@@ -78,7 +78,7 @@ jobs:
         with:
           name: Fujifilm-Print-Rust-Two-EXE-Windows
           path: publish/
-          retention-days: 30
+          retention-days: 1
       - name: Tạo gói cập nhật Rust chỉ chứa hai EXE
         if: github.event_name != 'pull_request'
         shell: pwsh
