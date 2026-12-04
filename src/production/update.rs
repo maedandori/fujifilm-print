@@ -104,6 +104,52 @@ pub mod app {
         let (version,sha256,size)=parse_proxy_manifest(&value)?;
         Ok(Some(ProxyRelease{base,token:config.agent_token,version,sha256,size}))
     }
+    #[derive(Debug)]
+    struct RemoteCommand {id:String,target:String}
+    fn remote_identity(v:&Value)->Result<RemoteCommand,String>{
+        let id=v["commandId"].as_str().ok_or("Missing Rust command ID")?;
+        let target=v["targetVersion"].as_str().ok_or("Missing Rust target version")?;
+        if uuid::Uuid::parse_str(id).is_err() || target.split('.').count()!=3 ||
+            !target.split('.').all(|p|!p.is_empty()&&p.len()<=9&&p.bytes().all(|b|b.is_ascii_digit())) ||
+            parse_version(target).is_none(){return Err("Invalid Rust update command".into())}
+        Ok(RemoteCommand{id:id.into(),target:target.into()})
+    }
+    struct RemoteApi {base:String,token:String,agent:String}
+    impl RemoteApi {
+        fn from_config(dir:&Path)->Result<Self,String>{
+            let c=crate::production::Config::load(&dir.join("config.ini"))?;
+            let base=proxy_base(&c.api_base_url)?;
+            if c.agent_token.is_empty(){return Err("Missing AgentToken".into())}
+            let agent=fs::read_to_string(dir.join("agent-id.txt")).map_err(|_|"Missing Agent ID")?;
+            let agent=agent.trim().to_owned();
+            if uuid::Uuid::parse_str(&agent).is_err(){return Err("Invalid Agent ID".into())}
+            Ok(Self{base,token:c.agent_token,agent})
+        }
+        fn request(&self,method:&str,path:&str)->ureq::Request{
+            ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).redirects(0).build()
+                .request(method,&format!("{}/api/print-agent/rust-update/{}",self.base,path))
+                .set("Authorization",&format!("Bearer {}",self.token)).set("X-Print-Agent-Id",&self.agent)
+        }
+        fn command(&self)->Result<Option<Value>,String>{
+            let res=match self.request("GET","command").call(){
+                Ok(r) if r.status()==200=>r,
+                Err(ureq::Error::Status(404|409,_))=>return Ok(None),
+                _=>return Err("Rust command API unavailable".into())
+            };
+            let bytes=read_response(res,8192,false)?;
+            Ok(Some(serde_json::from_slice(&bytes).map_err(|_|"Invalid Rust command response")?))
+        }
+        fn report(&self,cmd:&RemoteCommand,status:&str,error:Option<&str>)->Result<(),String>{
+            let body=serde_json::json!({"commandId":cmd.id,"targetVersion":cmd.target,"status":status,"error":error});
+            let res=self.request("POST","command/result").send_json(body).map_err(|_|"Rust command acknowledgement failed")?;
+            if res.status()!=200{return Err("Rust command acknowledgement rejected".into())}
+            Ok(())
+        }
+    }
+    fn validate_target(release:&ProxyRelease,expected:&str)->Result<(),String>{
+        if release.version!=expected{return Err("Requested Rust release is no longer the latest; request again".into())}
+        Ok(())
+    }
     fn proxy_package(r:&ProxyRelease)->Result<Vec<u8>,String>{
         let path=format!("package?version={}",r.version);
         let res=proxy_request(&r.base,&r.token,&path).call().map_err(|_|"Không tải được gói Rust từ Machine-Control")?;
@@ -133,6 +179,15 @@ pub mod app {
             drop(i);
             assert!(update_locks(&dir).is_ok());
             fs::remove_dir_all(dir).unwrap();
+        }
+        #[test] fn remote_command_requires_exact_version_and_valid_identity(){
+            let cmd=serde_json::json!({"commandId":"8b753a3e-6ed8-427a-98e7-41e5921c184d","targetVersion":"0.5.99"});
+            let parsed=remote_identity(&cmd).unwrap();
+            let release=ProxyRelease{base:"https://worker.example".into(),token:"synthetic".into(),version:"0.5.99".into(),sha256:"a".repeat(64),size:2048};
+            assert!(validate_target(&release,&parsed.target).is_ok());
+            assert!(validate_target(&release,"0.5.100").is_err());
+            assert!(remote_identity(&serde_json::json!({"commandId":"invalid","targetVersion":"0.5.99"})).is_err());
+            assert!(remote_identity(&serde_json::json!({"commandId":parsed.id,"targetVersion":"rust-v0.5.99"})).is_err());
         }
         #[test] fn proxy_manifest_is_rust_version_and_bounded(){
             let mut v=serde_json::json!({"version":"0.5.95","sha256":"a".repeat(64),"size":2048});
@@ -164,14 +219,48 @@ pub mod app {
         drop(installer);
         Ok(prepare)
     }
+    fn remote_check(tray_pid:u32)->Result<bool,String>{
+        let dir=executable_dir()?;
+        let _prepare=match update_locks(&dir){Ok(lock)=>lock,Err(_)=>return Ok(false)};
+        if tray_pid==0||!parent_running(tray_pid){return Ok(false)}
+        let api=RemoteApi::from_config(&dir)?;
+        let Some(body)=api.command()? else{return Ok(false)};
+        let current=parse_version(option_env!("FUJIFILM_BUILD_VERSION").unwrap_or("0.0.0")).ok_or("Invalid installed version")?;
+        if let Some(in_progress)=body.get("inProgress"){
+            let cmd=remote_identity(in_progress)?;
+            // Both local locks are idle and we hold preparation; no compatible
+            // installer can still own the previous command. Do not report failure
+            // for a newer running binary while its heartbeat is catching up.
+            if current<parse_version(&cmd.target).ok_or("Invalid target")?{
+                api.report(&cmd,"failed",Some("Interrupted update: no active local installer; installed version is unchanged"))?;
+            }
+            return Ok(false)
+        }
+        if body["update"]!=true{return Ok(false)}
+        let cmd=remote_identity(&body)?;
+        if current>=parse_version(&cmd.target).ok_or("Invalid target")?{return Ok(false)}
+        match check_locked(tray_pid,&dir,Some((&api,&cmd))){
+            Ok(true)=>Ok(true),
+            Ok(false)=>Ok(false),
+            Err(e)=>{
+                // The staging function cannot authorize installer drain after an
+                // error. A lost result acknowledgement is recovered on next poll.
+                let _=api.report(&cmd,"failed",Some(&e));
+                Err(e)
+            }
+        }
+    }
     pub fn check(tray_pid:u32)->Result<bool,String>{
-        // Chỉ yêu cầu dừng Core nếu đã xác minh có bản cập nhật mới.
         let dir=executable_dir()?;
         let _prepare=match update_locks(&dir){Ok(lock)=>lock,Err(_)=>return Ok(false)};
         if tray_pid==0||!parent_running(tray_pid){return Err("Print Agent tray is not running".into())}
+        check_locked(tray_pid,&dir,None)
+    }
+    fn check_locked(tray_pid:u32,dir:&Path,remote:Option<(&RemoteApi,&RemoteCommand)>)->Result<bool,String>{
         progress(5,"checking","Đang kiểm tra phiên bản Rust mới nhất...");
         let current=parse_version(option_env!("FUJIFILM_BUILD_VERSION").unwrap_or("0.0.0")).ok_or("Phiên bản hiện tại sai")?;
-        let (tag,bytes)=if let Some(release)=proxy_manifest(&dir)?{
+        let (tag,bytes)=if let Some(release)=proxy_manifest(dir)?{
+            if let Some((_,cmd))=remote{validate_target(&release,&cmd.target)?;}
             let tag=format!("rust-v{}",release.version);
             let latest=parse_version(&release.version).ok_or("Version Rust không hợp lệ")?;
             if latest<=current{
@@ -183,6 +272,7 @@ pub mod app {
             progress(75,"verifying","Đã xác minh SHA-256 gói Rust");
             (tag,bytes)
         }else{
+        if remote.is_some(){return Err("Private Rust proxy is unavailable; no fallback for remote commands".into())}
         let raw=ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build()
             .get(REPO).set("User-Agent","Fujifilm-Rust-Updater")
             .call().map_err(|e|e.to_string())?
@@ -239,13 +329,16 @@ pub mod app {
             let mut psbytes=vec![0xEF,0xBB,0xBF];
             psbytes.extend_from_slice(include_str!("../../scripts/install-rust-update.ps1").as_bytes());
             fs::write(&script,psbytes).map_err(|e|format!("Không thể tạo installer: {e}"))?;
+            // Claim only after checksum and complete staging, and only after
+            // a successful server acknowledgement for this exact command.
+            if let Some((api,cmd))=remote{api.report(cmd,"applying",None)?;}
             // The installer owns the drain only after full package validation.
             // A malformed archive or failed staging must never stop the print Core.
             // Tiến trình updater thoát trước khi PowerShell thay EXE.
             progress(90,"installing","Sẵn sàng cài đặt; nếu Settings đang mở, hãy đóng cửa sổ để hoàn tất");
             log(&format!("Da xac minh ZIP va SHA-256 ban {tag}; installer se cho job hien tai hoan tat"));
             let mut child=Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-WindowStyle","Hidden","-File"])
-                .arg(script).arg("-Stage").arg(&folder).arg("-Target").arg(&dir)
+                .arg(script).arg("-Stage").arg(&folder).arg("-Target").arg(dir)
                 .arg("-TrayPid").arg(tray_pid.to_string()).arg("-UpdaterPid").arg(std::process::id().to_string())
                 .creation_flags(0x08000000).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
                 .spawn().map_err(|e|e.to_string())?;
@@ -275,6 +368,10 @@ pub mod app {
         let args:Vec<String>=std::env::args().collect();
         let mut pid=0u32;
         if let Some(i)=args.iter().position(|x|x=="--tray-pid"){pid=args.get(i+1).and_then(|x|x.parse().ok()).unwrap_or(0);}
+        if args.iter().any(|x|x=="--remote-check"){
+            if let Err(e)=remote_check(pid){log(&format!("Remote Rust update: {e}"));}
+            return
+        }
         let watch=args.iter().any(|x|x=="--watch");
         loop{
             if watch && pid!=0&&!parent_running(pid){break}
