@@ -134,11 +134,6 @@ pub mod app {
         let result=Command::new("tasklist.exe").args(["/FI",&filter,"/FO","CSV","/NH"]).creation_flags(0x08000000).stdin(Stdio::null()).output();
         result.ok().is_some_and(|o|String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains(&image.to_ascii_lowercase()))
     }
-    fn core_running(dir:&Path)->bool{
-        let path=dir.join("rust-core-active.pid");
-        let pid=fs::read_to_string(path).ok().and_then(|v|v.trim().parse::<u32>().ok());
-        pid.is_some_and(parent_running)
-    }
     fn parent_running(pid:u32)->bool{
         let filter=format!("PID eq {pid}");
         Command::new("tasklist.exe").args(["/FI",&filter,"/FO","CSV","/NH"]).creation_flags(0x08000000).stdin(Stdio::null()).output()
@@ -195,23 +190,6 @@ pub mod app {
         if format!("{:x}",Sha256::digest(&bytes))!=expected.to_ascii_lowercase(){return Err("SHA256 gói cập nhật không khớp".into())}
             (tag.to_owned(),bytes)
         };
-        // Sau khi xác minh SHA-256, yêu cầu Core dừng hợp lệ giữa hai job.
-        progress(80,"waiting","Đang kiểm tra xem có job in đang chạy...");
-        if core_running(&dir) {
-            let stop=dir.join("rust-stop-request.flag");
-            fs::write(&stop,"stop-for-update").map_err(|e|e.to_string())?;
-            progress(82,"waiting","Đang chờ Print Agent hoàn thành job và dừng an toàn...");
-            let mut stopped=false;
-            for _ in 0..300 {
-                if !core_running(&dir){stopped=true;break}
-                thread::sleep(Duration::from_secs(1));
-            }
-            if !stopped {
-                progress(82,"deferred","Job chưa hoàn tất; hoãn cập nhật và sẽ kiểm tra lại");
-                log("Core chưa dừng (có thể đang in). Hoãn cập nhật để tránh gián đoạn.");
-                return Ok(false)
-            }
-        }
         // Không ghi file chương trình trước khi xác minh toàn bộ.
         progress(85,"preparing","Đang giải nén và chuẩn bị hai EXE...");
         let folder=std::env::temp_dir().join(format!("fujifilm-rust-{}",uuid::Uuid::new_v4()));
@@ -234,9 +212,11 @@ pub mod app {
             let mut psbytes=vec![0xEF,0xBB,0xBF];
             psbytes.extend_from_slice(include_str!("../../scripts/install-rust-update.ps1").as_bytes());
             fs::write(&script,psbytes).map_err(|e|format!("Không thể tạo installer: {e}"))?;
+            // The installer owns the drain only after full package validation.
+            // A malformed archive or failed staging must never stop the print Core.
             // Tiến trình updater thoát trước khi PowerShell thay EXE.
             progress(90,"installing","Sẵn sàng cài đặt; nếu Settings đang mở, hãy đóng cửa sổ để hoàn tất");
-            log(&format!("Da download va xac minh SHA-256 ban {tag}; bat dau thay EXE khi Core da dung"));
+            log(&format!("Da xac minh ZIP va SHA-256 ban {tag}; installer se cho job hien tai hoan tat"));
             Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-WindowStyle","Hidden","-File"])
                 .arg(script).arg("-Stage").arg(&folder).arg("-Target").arg(&dir)
                 .arg("-TrayPid").arg(tray_pid.to_string()).arg("-UpdaterPid").arg(std::process::id().to_string())
