@@ -1,0 +1,43 @@
+name: Test HONSYA163 local build
+on:
+  push:
+    branches: [test/honsya163-build]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: [self-hosted, Windows, X64, personal-build]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify runner
+        shell: powershell
+        run: |
+          if ($env:RUNNER_NAME -ne 'HONSYA163') { throw 'Unexpected runner' }
+          hostname
+      - name: Inspect Rust and PowerShell
+        shell: powershell
+        run: |
+          rustc --version
+          cargo --version
+          if (Get-Command pwsh -ErrorAction SilentlyContinue) { pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()' } else { Write-Warning 'PowerShell 7 not installed' }
+      - name: Compile locally without publishing
+        shell: powershell
+        run: |
+          $mutex = New-Object System.Threading.Mutex($false, 'Global\MaedandoriLocalBuildTest')
+          $held = $false
+          try {
+            try { $held = $mutex.WaitOne([TimeSpan]::FromMinutes(80)) } catch [System.Threading.AbandonedMutexException] { $held = $true }
+            if (!$held) { throw 'Timed out waiting for shared build slot' }
+            cargo build --release --bin print-tray-rust --features agent-icon
+            if ($LASTEXITCODE -ne 0) { throw 'Command failed: cargo build --release --bin print-tray-rust --features agent-icon' }
+            cargo build --release --bin print-settings-rust --features settings-icon
+            if ($LASTEXITCODE -ne 0) { throw 'Command failed: cargo build --release --bin print-settings-rust --features settings-icon' }
+            foreach ($file in @('target/release/print-tray-rust.exe','target/release/print-settings-rust.exe')) { if (!(Test-Path $file)) { throw "Missing $file" }; Get-Item $file | Select-Object Name, Length }
+          } finally {
+            if ($held) { $mutex.ReleaseMutex() }
+            $mutex.Dispose()
+          }
