@@ -27,6 +27,16 @@ function UpdateProgress([int]$percent,[string]$stage,[string]$message) {
   Move-Item -LiteralPath $tmp -Destination $dest
  } catch {}
 }
+$installLock = $null
+# Fail before any progress changes, drain, rollback or restart if another
+# installer owns the lock. The handle is released by Windows on process exit.
+try {
+ $installLock = [IO.File]::Open((Join-Path $Target 'rust-update-install.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+ [IO.File]::WriteAllText((Join-Path $Stage 'installer-ready'),'ready')
+} catch {
+ if($null -ne $installLock){$installLock.Dispose()}
+ exit 1
+}
 try {
  foreach($file in $files) {
   if(-not (Test-Path -LiteralPath (Join-Path $Stage $file) -PathType Leaf)) {
@@ -38,6 +48,7 @@ try {
    try {Wait-Process -Id $UpdaterPid -Timeout 30 -ErrorAction SilentlyContinue} catch {}
    if(Get-Process -Id $UpdaterPid -ErrorAction SilentlyContinue) {throw 'Updater is still running'}
  }
+ if(-not (Test-Path -LiteralPath (Join-Path $Stage 'installer-commit') -PathType Leaf)) {throw 'Updater handoff was not committed'}
  # Validate Settings before draining the Core; never stop a printer merely
  # because Settings is open or an archive failed to stage.
  UpdateProgress 91 'waiting-settings' 'Đang chờ đóng Print Settings để cài đặt an toàn...'
@@ -145,4 +156,5 @@ try {
    UpdateProgress 100 'completed' 'Cập nhật thành công, Print Agent đã được khởi động lại'
    try {Remove-Item -LiteralPath $Stage -Recurse -Force -ErrorAction SilentlyContinue} catch {}
  }
+ if($null -ne $installLock){$installLock.Dispose()}
 }

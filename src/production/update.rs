@@ -122,6 +122,18 @@ pub mod app {
             assert!(proxy_base("http://127.0.0.1:8000").is_ok());
             for bad in ["http://worker.example","https://name:pass@worker.example","https://worker.example/?token=x","https://worker.example/#x"]{assert!(proxy_base(bad).is_err())}
         }
+        #[test] fn concurrent_update_locks_fail_closed_and_recover(){
+            let dir=std::env::temp_dir().join(format!("fujifilm-lock-test-{}",uuid::Uuid::new_v4()));
+            fs::create_dir(&dir).unwrap();
+            let p=update_locks(&dir).unwrap();
+            assert!(update_locks(&dir).is_err());
+            let i=exclusive_lock(&dir,"rust-update-install.lock").unwrap();
+            drop(p);
+            assert!(update_locks(&dir).is_err());
+            drop(i);
+            assert!(update_locks(&dir).is_ok());
+            fs::remove_dir_all(dir).unwrap();
+        }
         #[test] fn proxy_manifest_is_rust_version_and_bounded(){
             let mut v=serde_json::json!({"version":"0.5.95","sha256":"a".repeat(64),"size":2048});
             assert!(parse_proxy_manifest(&v).is_ok());
@@ -139,9 +151,24 @@ pub mod app {
         Command::new("tasklist.exe").args(["/FI",&filter,"/FO","CSV","/NH"]).creation_flags(0x08000000).stdin(Stdio::null()).output()
           .ok().is_some_and(|o|String::from_utf8_lossy(&o.stdout).contains(&format!(",\"{pid}\",")))
     }
+    // Keep lock files, not stale PID/flag state: Windows releases the
+    // exclusive handle even when its process crashes. Never unlink the files.
+    fn exclusive_lock(dir:&Path,name:&str)->Result<fs::File,String>{
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new().read(true).write(true).create(true).share_mode(0)
+            .open(dir.join(name)).map_err(|_|"Rust update lock unavailable".to_string())
+    }
+    fn update_locks(dir:&Path)->Result<fs::File,String>{
+        let prepare=exclusive_lock(dir,"rust-update-prepare.lock")?;
+        let installer=exclusive_lock(dir,"rust-update-install.lock")?;
+        drop(installer);
+        Ok(prepare)
+    }
     pub fn check(tray_pid:u32)->Result<bool,String>{
         // Chỉ yêu cầu dừng Core nếu đã xác minh có bản cập nhật mới.
         let dir=executable_dir()?;
+        let _prepare=match update_locks(&dir){Ok(lock)=>lock,Err(_)=>return Ok(false)};
+        if tray_pid==0||!parent_running(tray_pid){return Err("Print Agent tray is not running".into())}
         progress(5,"checking","Đang kiểm tra phiên bản Rust mới nhất...");
         let current=parse_version(option_env!("FUJIFILM_BUILD_VERSION").unwrap_or("0.0.0")).ok_or("Phiên bản hiện tại sai")?;
         let (tag,bytes)=if let Some(release)=proxy_manifest(&dir)?{
@@ -217,11 +244,26 @@ pub mod app {
             // Tiến trình updater thoát trước khi PowerShell thay EXE.
             progress(90,"installing","Sẵn sàng cài đặt; nếu Settings đang mở, hãy đóng cửa sổ để hoàn tất");
             log(&format!("Da xac minh ZIP va SHA-256 ban {tag}; installer se cho job hien tai hoan tat"));
-            Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-WindowStyle","Hidden","-File"])
+            let mut child=Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-WindowStyle","Hidden","-File"])
                 .arg(script).arg("-Stage").arg(&folder).arg("-Target").arg(&dir)
                 .arg("-TrayPid").arg(tray_pid.to_string()).arg("-UpdaterPid").arg(std::process::id().to_string())
                 .creation_flags(0x08000000).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
                 .spawn().map_err(|e|e.to_string())?;
+            // The installer must hold its exclusive lock before we release
+            // preparation. It cannot drain until our process has exited AND
+            // we have committed the unique staging directory handoff.
+            let ready=folder.join("installer-ready");
+            let commit=folder.join("installer-commit");
+            let mut accepted=false;
+            for _ in 0..100 {
+                if ready.is_file(){accepted=true;break}
+                if child.try_wait().map_err(|e|e.to_string())?.is_some(){break}
+                thread::sleep(Duration::from_millis(100));
+            }
+            if !accepted || fs::write(&commit,b"ready").is_err(){
+                let _=child.kill();let _=child.wait();
+                return Err("Rust installer lock handoff failed".into())
+            }
             log(&format!("Đã kiểm tra SHA-256. Chuẩn bị cập nhật Rust từ {:?} lên {tag}",current));
             Ok(())
         })();
