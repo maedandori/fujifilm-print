@@ -4,6 +4,17 @@ fn main() {
     let agent=std::env::var_os("CARGO_FEATURE_AGENT_ICON").is_some();
     let settings=std::env::var_os("CARGO_FEATURE_SETTINGS_ICON").is_some();
     if agent && settings {panic!("Chọn đúng một loại icon khi build từng EXE");}
+    #[cfg(feature="settings-tauri")]
+    {
+        assert!(settings && !agent, "Use settings-tauri together with settings-icon");
+        let output=std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+        let file=output.join("print-settings.ico");
+        std::fs::write(&file,build_icon(false)).expect("Không ghi được ICO");
+        tauri_build::try_build(tauri_build::Attributes::new().windows_attributes(
+            tauri_build::WindowsAttributes::new().window_icon_path(file)
+        )).expect("Không tạo được Tauri Settings");
+        return;
+    }
     if !agent && !settings {return}
     let output=std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     let file=output.join(if agent{"print-agent.ico"}else{"print-settings.ico"});

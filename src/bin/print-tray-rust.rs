@@ -35,6 +35,7 @@ fn tray_main() {
  nwg::MenuItem::builder().text("Kết thúc Print Agent / 終了").parent(&menu).build(&mut exit).unwrap();
  let base=std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
  let _instance_guard=match crate::single_instance(){Some(g)=>g,None=>{nwg::simple_message("Fujifilm Rust","Print Agent đã mở trên System Tray.");return}};
+ let _settings_tray_registration=register_settings_tray(&base);
  let started_child=match check_local_config(&base){
     Err(e)=>{production::log(&format!("Không tự kết nối: {e}"));None},
     Ok(())=>{
@@ -151,6 +152,7 @@ fn check_local_config(base:&std::path::Path)->Result<(),String>{
 #[cfg(windows)]
 fn main(){
  let args:Vec<String>=std::env::args().collect();
+ if args.iter().any(|v|v=="--manual-settings-update"){std::process::exit(update::app::manual_settings_update(&args));}
  if args.iter().any(|v|v=="--update-check"){update::app::main();return;}
  if args.iter().any(|v|v=="--core"){
    if let Err(e)=production::engine::run(args.iter().any(|v|v=="--enable-live")){production::log(&format!("LỖI CORE: {e}"));std::process::exit(1);}
@@ -192,4 +194,17 @@ fn single_instance()->Option<InstanceMutex>{
   if GetLastError()==183{let _=CloseHandle(handle);return None}
   Some(InstanceMutex(handle))
  }
+}
+
+
+// This lock is held only by the tray in this installation directory. A stale
+// PID file is harmless when no tray holds the lock.
+#[cfg(windows)]
+fn register_settings_tray(base:&std::path::Path)->Option<std::fs::File>{
+ use std::{fs::OpenOptions,os::windows::fs::OpenOptionsExt};
+ let file=OpenOptions::new().read(true).write(true).create(true).share_mode(0)
+  .open(base.join("rust-settings-tray.lock")).ok()?;
+ let _=std::fs::remove_file(base.join("rust-settings-tray.pid"));
+ std::fs::write(base.join("rust-settings-tray.pid"),std::process::id().to_string()).ok()?;
+ Some(file)
 }

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="vi">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fujifilm Print Settings</title><link rel="stylesheet" href="style.css"><script src="settings.js" defer></script></head>
+<body>
+<main>
+<header><div><p class="kicker">FUJIFILM PRINT</p><h1>Print Settings <small>印刷設定</small></h1></div><p id="version" class="badge"></p></header>
+<p id="notice" role="status"></p>
+<form id="settings">
+<fieldset id="fields" disabled>
+<legend>Kết nối và máy in / 接続・プリンター</legend>
+<label for="api_base_url">API Machine-Control</label><input id="api_base_url" autocomplete="off" spellcheck="false">
+<label for="agent_token">Agent Token</label><div class="row"><input id="agent_token" type="password" autocomplete="new-password"><button id="connection" type="button">Kiểm tra kết nối</button></div>
+<label for="printer_name">Máy in Windows / プリンター</label><div class="row"><select id="printer_name"></select><button id="refresh" type="button">Làm mới</button></div>
+<label for="printer_display_name">Tên hiển thị / 表示名</label><input id="printer_display_name">
+<label for="template_path">File mẫu XLSX / テンプレート</label><div class="row"><input id="template_path"><button type="button" data-browse="xlsx">Chọn file</button></div>
+<label for="poll_seconds">Chu kỳ kiểm tra (giây) / 確認間隔</label><input id="poll_seconds" type="number" min="2" max="300" required>
+<label for="print_mode">Chế độ in / 印刷方式</label>
+<select id="print_mode"><option value="pdfprint">Xuất PDF rồi in / PDFを印刷</option><option value="pdf">Chỉ lưu PDF / PDF保存のみ</option><option value="printer">In máy in (cấu hình cũ) / 旧設定</option></select>
+<label for="pdf_output_path">Thư mục PDF / PDF保存先</label><div class="row"><input id="pdf_output_path"><button type="button" data-browse="folder">Chọn thư mục</button></div>
+<label for="pdf_printer_exe">SumatraPDF.exe / PDF印刷ツール</label><div class="row"><input id="pdf_printer_exe"><button type="button" data-browse="exe">Chọn EXE</button></div>
+<label for="max_pdf_pages">Số trang tối đa mỗi PDF / 最大ページ数</label><input id="max_pdf_pages" type="number" min="1" max="100" required>
+<label class="wide"><input type="checkbox" id="auto_update_enabled"> Tự động kiểm tra cập nhật khi rảnh / 自動更新</label>
+<label class="wide"><input type="checkbox" id="launch_at_login"> Khởi động cùng Windows khi đăng nhập / Windows起動</label>
+<button type="submit" id="save" class="primary wide">Lưu cấu hình / 設定を保存</button>
+</fieldset>
+</form>
+<section class="card" aria-labelledby="updateHeading">
+<h2 id="updateHeading">Cập nhật / 更新</h2>
+<p>Dùng cấu hình đã lưu. Nếu có bản mới, bạn sẽ được yêu cầu đóng Settings sau khi tải và xác minh. Print Agent sẽ chờ lệnh in đang chạy hoàn thành.</p>
+<p id="updateStatus" role="status">Chưa có hoạt động cập nhật.</p>
+<progress id="progress" max="100" value="0" aria-label="Tiến độ cập nhật" hidden></progress>
+<div class="row actions"><button id="update" type="button" class="primary" disabled>Kiểm tra và cập nhật / 更新確認</button><button id="finish" type="button" hidden>Đóng Settings để cài đặt / 閉じて更新</button></div>
+</section>
+</main>
+</body></html>
