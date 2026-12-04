@@ -33,6 +33,9 @@ pub mod app {
         let request=ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).build()
             .get(url).set("User-Agent","Fujifilm-Rust-Updater").set("Accept","application/octet-stream");
         let res=request.call().map_err(|e|e.to_string())?;
+        read_response(res,max,show_download)
+    }
+    fn read_response(res:ureq::Response,max:usize,show_download:bool)->Result<Vec<u8>,String>{
         let expected=res.header("Content-Length").and_then(|v|v.parse::<usize>().ok()).filter(|v|*v>0);
         let mut input=res.into_reader();let mut data=Vec::new();let mut block=[0u8;65536];
         let mut last_pct=0u8;
@@ -55,6 +58,77 @@ pub mod app {
         }
         Ok(data)
     }
+    // The private GitHub token remains on Machine-Control. Only AgentToken
+    // is sent to the configured Worker, never to GitHub or a redirect.
+    struct ProxyRelease {
+        base:String, token:String, version:String, sha256:String, size:usize
+    }
+    fn proxy_base(raw:&str)->Result<String,String>{
+        let u=url::Url::parse(raw.trim()).map_err(|_|"ApiBaseUrl không hợp lệ")?;
+        let local=matches!(u.host_str(),Some("localhost"|"127.0.0.1"|"[::1]"));
+        if !(u.scheme()=="https"||(u.scheme()=="http"&&local))||u.host_str().is_none()||
+            !u.username().is_empty()||u.password().is_some()||u.query().is_some()||u.fragment().is_some(){
+            return Err("ApiBaseUrl phải dùng HTTPS và không chứa thông tin đăng nhập".into())
+        }
+        Ok(u.as_str().trim_end_matches('/').to_owned())
+    }
+    fn parse_proxy_manifest(v:&Value)->Result<(String,String,usize),String>{
+        let version=v["version"].as_str().ok_or("Thiếu version Rust")?;
+        if version.split('.').count()!=3||!version.split('.').all(|p|!p.is_empty()&&p.bytes().all(|b|b.is_ascii_digit()))||parse_version(version).is_none(){
+            return Err("Version Rust không hợp lệ".into())
+        }
+        let hash=v["sha256"].as_str().ok_or("Thiếu SHA256 Rust")?;
+        if hash.len()!=64||!hash.bytes().all(|b|b.is_ascii_hexdigit()){return Err("SHA256 Rust không hợp lệ".into())}
+        let size=v["size"].as_u64().filter(|n|(1024..=120*1024*1024).contains(n)).ok_or("Kích thước gói Rust không hợp lệ")? as usize;
+        Ok((version.into(),hash.to_ascii_lowercase(),size))
+    }
+    fn proxy_request(base:&str,token:&str,path:&str)->ureq::Request{
+        ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).redirects(0).build()
+            .get(&format!("{base}/api/print-agent/rust-update/{path}"))
+            .set("Authorization",&format!("Bearer {token}"))
+            .set("User-Agent","Fujifilm-Rust-Updater")
+    }
+    fn proxy_manifest(dir:&Path)->Result<Option<ProxyRelease>,String>{
+        let config_path=dir.join("config.ini");
+        if !config_path.is_file(){return Ok(None)}
+        let config=crate::production::Config::load(&config_path)?;
+        if config.api_base_url.trim().is_empty()||config.agent_token.is_empty(){return Ok(None)}
+        let base=proxy_base(&config.api_base_url)?;
+        let res=match proxy_request(&base,&config.agent_token,"latest").call(){
+            Ok(r) if r.status()==200=>r,
+            Err(ureq::Error::Status(404,_))=>return Ok(None), // old Worker; public repo only
+            _=>return Err("Không đọc được bản Rust từ Machine-Control (kiểm tra token/quyền repo)".into()),
+        };
+        let body=read_response(res,8192,false)?;
+        let value:Value=serde_json::from_slice(&body).map_err(|_|"Manifest Rust từ Worker không hợp lệ")?;
+        let (version,sha256,size)=parse_proxy_manifest(&value)?;
+        Ok(Some(ProxyRelease{base,token:config.agent_token,version,sha256,size}))
+    }
+    fn proxy_package(r:&ProxyRelease)->Result<Vec<u8>,String>{
+        let path=format!("package?version={}",r.version);
+        let res=proxy_request(&r.base,&r.token,&path).call().map_err(|_|"Không tải được gói Rust từ Machine-Control")?;
+        if res.status()!=200{return Err("Worker trả trạng thái tải không hợp lệ".into())}
+        let bytes=read_response(res,r.size,true)?;
+        if bytes.len()!=r.size||format!("{:x}",Sha256::digest(&bytes))!=r.sha256{
+            return Err("Kích thước hoặc SHA256 gói Rust không khớp".into())
+        }
+        Ok(bytes)
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test] fn proxy_rejects_credentials_and_unsafe_transport(){
+            assert!(proxy_base("https://worker.example").is_ok());
+            assert!(proxy_base("http://127.0.0.1:8000").is_ok());
+            for bad in ["http://worker.example","https://name:pass@worker.example","https://worker.example/?token=x","https://worker.example/#x"]{assert!(proxy_base(bad).is_err())}
+        }
+        #[test] fn proxy_manifest_is_rust_version_and_bounded(){
+            let mut v=serde_json::json!({"version":"0.5.95","sha256":"a".repeat(64),"size":2048});
+            assert!(parse_proxy_manifest(&v).is_ok());
+            v["version"]=serde_json::json!("rust-v0.5.95");assert!(parse_proxy_manifest(&v).is_err());
+            v["version"]=serde_json::json!("0.5.95");v["size"]=serde_json::json!(999999999);assert!(parse_proxy_manifest(&v).is_err());
+        }
+    }
     fn process_running(image:&str)->bool{
         let filter=format!("IMAGENAME eq {image}");
         let result=Command::new("tasklist.exe").args(["/FI",&filter,"/FO","CSV","/NH"]).creation_flags(0x08000000).stdin(Stdio::null()).output();
@@ -74,6 +148,19 @@ pub mod app {
         // Chỉ yêu cầu dừng Core nếu đã xác minh có bản cập nhật mới.
         let dir=executable_dir()?;
         progress(5,"checking","Đang kiểm tra phiên bản Rust mới nhất...");
+        let current=parse_version(option_env!("FUJIFILM_BUILD_VERSION").unwrap_or("0.0.0")).ok_or("Phiên bản hiện tại sai")?;
+        let (tag,bytes)=if let Some(release)=proxy_manifest(&dir)?{
+            let tag=format!("rust-v{}",release.version);
+            let latest=parse_version(&release.version).ok_or("Version Rust không hợp lệ")?;
+            if latest<=current{
+                progress(100,"up-to-date",&format!("Đã là phiên bản mới nhất: {tag}"));
+                return Ok(false)
+            }
+            progress(15,"downloading","Đang tải gói Rust qua Machine-Control...");
+            let bytes=proxy_package(&release)?;
+            progress(75,"verifying","Đã xác minh SHA-256 gói Rust");
+            (tag,bytes)
+        }else{
         let raw=ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build()
             .get(REPO).set("User-Agent","Fujifilm-Rust-Updater")
             .call().map_err(|e|e.to_string())?
@@ -81,7 +168,6 @@ pub mod app {
         let meta:Value=serde_json::from_str(&raw).map_err(|e|e.to_string())?;
         let tag=meta["tag_name"].as_str().ok_or("Thiếu version GitHub Release")?;
         let latest=parse_version(tag).ok_or("Phiên bản release Rust không hợp lệ")?;
-        let current=parse_version(option_env!("FUJIFILM_BUILD_VERSION").unwrap_or("0.0.0")).ok_or("Phiên bản hiện tại sai")?;
         if latest<=current {
             progress(100,"up-to-date",&format!("Đã là phiên bản mới nhất: {tag}"));
             log(&format!("Cap nhat: dang la ban moi nhat ({}); chi cap nhat khi phat hien ban cao hon",tag));
@@ -107,6 +193,8 @@ pub mod app {
         let bytes=fetch(&zip_url,120*1024*1024,true)?;
         progress(75,"verifying","Đã tải xong; đang xác minh SHA-256...");
         if format!("{:x}",Sha256::digest(&bytes))!=expected.to_ascii_lowercase(){return Err("SHA256 gói cập nhật không khớp".into())}
+            (tag.to_owned(),bytes)
+        };
         // Sau khi xác minh SHA-256, yêu cầu Core dừng hợp lệ giữa hai job.
         progress(80,"waiting","Đang kiểm tra xem có job in đang chạy...");
         if core_running(&dir) {
