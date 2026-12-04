@@ -72,20 +72,17 @@ jobs:
           $files=Get-ChildItem publish -File
           if($files.Count -ne 2){throw 'Gói phải có đúng 2 EXE'}
           $files | ForEach-Object { Write-Host ("{0} - {1} bytes" -f $_.Name,$_.Length) }
-      - name: Xuất 2 EXE để tải thủ công
-        uses: actions/upload-artifact@v4
-        continue-on-error: true
-        with:
-          name: Fujifilm-Print-Rust-Two-EXE-Windows
-          path: publish/
-          retention-days: 1
       - name: Tạo gói cập nhật Rust chỉ chứa hai EXE
-        if: github.event_name != 'pull_request'
         shell: pwsh
         run: |
           Compress-Archive -Path publish/Print-Agent.exe,publish/Print-Settings.exe -DestinationPath fujifilm-rust-update.zip -CompressionLevel Optimal
           $hash=(Get-FileHash fujifilm-rust-update.zip -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  fujifilm-rust-update.zip" | Set-Content -Encoding ascii fujifilm-rust-update.sha256
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path fujifilm-rust-update.zip).Path)
+          try {
+            $names = @($archive.Entries | ForEach-Object { $_.FullName } | Sort-Object)
+            if ($names.Count -ne 2 -or ($names -join ',') -ne 'Print-Agent.exe,Print-Settings.exe') { throw 'Invalid update ZIP contents' }
+          } finally { $archive.Dispose() }
       - name: Phát hành riêng bản Rust
         if: github.event_name != 'pull_request'
         shell: pwsh
@@ -94,3 +91,4 @@ jobs:
         run: |
           $tag="rust-v${{ env.FUJIFILM_BUILD_VERSION }}"
           gh release create $tag fujifilm-rust-update.zip fujifilm-rust-update.sha256 --title "Fujifilm Print fp${{ env.FUJIFILM_BUILD_VERSION }} - Two EXE" --notes "Chỉ Print-Agent.exe và Print-Settings.exe. Giữ nguyên config.ini, agent-id.txt và template." --latest --target "${{ github.sha }}"
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub release creation failed' }
