@@ -1,0 +1,11 @@
+{
+  "productName": "Fujifilm Print Settings",
+  "identifier": "jp.maedandori.fujifilm-print-settings",
+  "build": { "frontendDist": "settings-ui" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [{ "label": "settings", "title": "Fujifilm Print Settings / 印刷設定", "width": 880, "height": 760, "minWidth": 480, "minHeight": 540, "center": true }],
+    "security": { "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'" }
+  },
+  "bundle": { "active": false, "icon": ["icons/print-settings.ico", "icons/print-settings.png"] }
+}
