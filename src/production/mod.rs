@@ -74,19 +74,117 @@ impl Job{
  pub fn part(&self,offset:usize,count:usize,copy:usize)->Self{let mut j=self.clone();j.job_id=format!("{}_part_{}_copy_{}",self.job_id,offset/count.max(1)+1,copy+1);j.copies=1;j.start_number+=offset;j.cards=self.cards.iter().skip(offset).take(count).cloned().collect();j}
 }
 pub fn agent_id()->Result<String,String>{let p=Config::base_dir().join("agent-id.txt");if p.exists(){let s=fs::read_to_string(&p).map_err(|e|e.to_string())?;let t=s.trim();if uuid::Uuid::parse_str(t).is_ok(){return Ok(t.into())}return Err("agent-id.txt không hợp lệ; không tự thay mã thiết bị".into())}let id=uuid::Uuid::new_v4().to_string();fs::write(&p,&id).map_err(|e|e.to_string())?;Ok(id)}
+const AGENT_LOG_LIMIT:u64=1024*1024;
+const AGENT_LOG_BACKUPS:usize=3;
+fn log_backup(path:&Path,n:usize)->PathBuf{
+ let mut name=path.as_os_str().to_os_string();name.push(format!(".{n}"));PathBuf::from(name)
+}
+#[cfg(windows)]
+fn acquire_log_lock(path:&Path)->std::io::Result<fs::File>{
+ use std::os::windows::fs::OpenOptionsExt;
+ use std::time::Duration;
+ let mut last=None;
+ for _ in 0..10{
+  match fs::OpenOptions::new().read(true).write(true).create(true).share_mode(0).open(path){
+   Ok(file)=>return Ok(file),
+   Err(e) if e.raw_os_error()==Some(32)||e.raw_os_error()==Some(33)=>{last=Some(e);std::thread::sleep(Duration::from_millis(5));},
+   Err(e)=>return Err(e)
+  }
+ }
+ Err(last.unwrap_or_else(||std::io::Error::new(std::io::ErrorKind::WouldBlock,"Log lock busy")))
+}
+fn remove_log_if_exists(path:&Path)->std::io::Result<()>{
+ match fs::remove_file(path){Ok(())=>Ok(()),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e)}
+}
+fn move_log_if_exists(from:&Path,to:&Path)->std::io::Result<()>{
+ match fs::metadata(from){Ok(m) if m.is_file()=>fs::rename(from,to),Ok(_)=>Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"Log backup is not a file")),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e)}
+}
+fn append_agent_log(path:&Path,line:&str,limit:u64,backups:usize)->std::io::Result<()>{
+ use std::io::Write;
+ // Core, tray, Settings and socket threads may log concurrently. On Windows
+ // hold an exclusive file handle for the entire metadata/rotation/append
+ // transaction. Never delete the lock file; Windows releases a crashed owner.
+ #[cfg(windows)]
+ let _lock={
+  let mut name=path.as_os_str().to_os_string();name.push(".lock");
+  acquire_log_lock(Path::new(&name))?
+ };
+ #[cfg(not(windows))]
+ let _lock={
+  static LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());
+  LOCK.lock().map_err(|_|std::io::Error::new(std::io::ErrorKind::Other,"Log lock poisoned"))?
+ };
+ if limit<64||backups==0{return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"Invalid rotation limits"))}
+ // Bound individual messages without breaking UTF-8.
+ let bounded=if line.len() as u64>limit{
+  let suffix=" ... [truncated]\n";
+  let mut end=limit as usize-suffix.len();
+  while !line.is_char_boundary(end){end-=1;}
+  format!("{}{}", &line[..end],suffix)
+ }else{line.to_owned()};
+ let size=match fs::metadata(path){Ok(m)=>m.len(),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>0,Err(e)=>return Err(e)};
+ if size>0&&size.saturating_add(bounded.len() as u64)>limit{
+  // Rename only exact owned log names. If a viewer locks a file, do not
+  // append past the limit or delete the current log to force rotation.
+  remove_log_if_exists(&log_backup(path,backups))?;
+  for n in (1..backups).rev(){move_log_if_exists(&log_backup(path,n),&log_backup(path,n+1))?;}
+  move_log_if_exists(path,&log_backup(path,1))?;
+ }
+ let mut f=fs::OpenOptions::new().create(true).append(true).open(path)?;
+ f.write_all(bounded.as_bytes())
+}
 pub fn log(message:&str){
  use chrono::{FixedOffset,Utc};
- use std::io::Write;
  // Ghi thời gian Nhật Bản (UTC+09:00) nhất quán, kể cả khi máy Windows đổi múi giờ.
  let jst=FixedOffset::east_opt(9*3600).expect("JST offset hợp lệ");
  let timestamp=Utc::now().with_timezone(&jst).format("%Y-%m-%d %H:%M:%S%.3f JST").to_string();
  let line=format!("[{timestamp}] {message}\n");
  let p=Config::base_dir().join("print-agent-rust.log");
- if let Ok(mut f)=fs::OpenOptions::new().create(true).append(true).open(p){let _=f.write_all(line.as_bytes());}
+ if let Err(e)=append_agent_log(&p,&line,AGENT_LOG_LIMIT,AGENT_LOG_BACKUPS){eprintln!("Print Agent log unavailable: {e}");}
  println!("[{timestamp}] {message}");
 }
 #[cfg(test)]mod tests{
 use super::*;
 #[test]fn parse_source_sample(){let j=Job::parse(include_str!("../../sample-job.json")).unwrap();assert!(j.cards.len()>0);}
 #[test]fn default_settings(){assert!(Config::default().check().is_ok());}
+#[test]fn agent_log_rotates_and_retains_three_backups(){
+ let dir=std::env::temp_dir().join(format!("print-log-test-{}",uuid::Uuid::new_v4()));
+ fs::create_dir(&dir).unwrap();
+ let path=dir.join("print-agent-rust.log");
+ fs::write(dir.join("config.ini"),"preserved").unwrap();
+ for i in 0..10{
+  let line=format!("{i:02} {}\n","x".repeat(60));
+  append_agent_log(&path,&line,64,3).unwrap();
+ }
+ assert!(fs::read_to_string(&path).unwrap().starts_with("09 "));
+ for n in 1..=3{
+  let p=log_backup(&path,n);
+  assert!(fs::metadata(&p).unwrap().len()<=64);
+  assert!(fs::read_to_string(p).unwrap().starts_with(&format!("{:02} ",9-n)));
+ }
+ assert!(!log_backup(&path,4).exists());
+ assert_eq!(fs::read_to_string(dir.join("config.ini")).unwrap(),"preserved");
+ fs::remove_dir_all(dir).unwrap();
+}
+#[test]fn agent_log_limits_large_utf8_entries(){
+ let dir=std::env::temp_dir().join(format!("print-log-utf8-{}",uuid::Uuid::new_v4()));
+ fs::create_dir(&dir).unwrap();
+ let path=dir.join("print-agent-rust.log");
+ append_agent_log(&path,&"日本語".repeat(100),64,3).unwrap();
+ let text=fs::read_to_string(&path).unwrap();
+ assert!(text.len()<=64);
+ assert!(text.ends_with("[truncated]\n"));
+ fs::remove_dir_all(dir).unwrap();
+}
+#[test]fn agent_log_existing_file_is_preserved_at_first_rotation(){
+ let dir=std::env::temp_dir().join(format!("print-log-existing-{}",uuid::Uuid::new_v4()));
+ fs::create_dir(&dir).unwrap();
+ let path=dir.join("print-agent-rust.log");
+ let old="a".repeat(80);
+ fs::write(&path,&old).unwrap();
+ append_agent_log(&path,"new\n",64,3).unwrap();
+ assert_eq!(fs::read_to_string(&path).unwrap(),"new\n");
+ assert_eq!(fs::read_to_string(log_backup(&path,1)).unwrap(),old);
+ fs::remove_dir_all(dir).unwrap();
+}
 }
