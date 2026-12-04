@@ -1,0 +1,49 @@
+# Fujifilm-print — Sổ lịch sử lỗi / 障害・再発防止記録
+
+Persistent engineering memory. Read this file before changing production code. This is not the runtime log: the installed agent writes print-agent-rust.log locally. Record verified facts separately from hypotheses; never copy production tokens, private configuration, machine IDs or print records here. Dates use JST.
+
+| ID | Issue | Status |
+|---|---|---|
+| FP-001 | GitHub Actions storage quota / release blocked | Prevention merged in #3; post-merge release verification pending |
+| FP-002 | PowerShell 5.1 UTF-8 script parsing | Existing mitigation; verify on Windows |
+| FP-003 | Duplicate printing after partial execution or lost status | Safety invariant; real-printer verification pending |
+| FP-004 | WebSocket connected but repeated HTTP polling | v2 migration in progress |
+| FP-005 | Private release token / Rust and C# update packages | Configuration and compatibility verification pending |
+
+## FP-001 — Artifact quota (2026-12-04)
+- Report: Actions storage reached quota across private repositories. Old workflow uploaded two EXEs via upload-artifact.
+- Confirmed change: PR #3, merge 44a9a33eba197019eb6053fee3589ed28ef72db7; PR Windows CI run 47221351957 passed.
+- Prevention: build and validate both EXEs, publish ZIP and SHA256 directly to Releases from the same job. Preserve rust-v tags, fp version labels, existing update asset names, config.ini, agent-id.txt and old Releases. Never upload/download Actions artifacts. No billing change.
+- Post-merge release and installed updater verification remain pending.
+
+## FP-002 — Windows PowerShell 5.1 encoding
+- Existing engine regenerates embedded Excel export script with UTF-8 BOM. Installer/export scripts must pass Windows PowerShell 5.1 parser in CI.
+- Preserve hidden child windows, Excel COM behavior and unique PDF file paths. Do not overwrite PDFs still in use.
+- Real Excel 2013 and printer verification remains necessary; CI parser success is not proof of printing.
+
+## FP-003 — Duplicate printing
+- Risk: a later PDF chunk or status POST can fail after earlier pages were submitted. A retry can physically print duplicates.
+- Invariants: claim jobs through the existing authoritative Worker/D1 endpoint; process one job at a time; WebSocket messages are wake hints, not authorization or job payloads. Do not automatically replay a claimed job or reprint on lost acknowledgement. Stop/restart only between jobs. Do not share agent-id.txt between concurrently running C# and Rust agents.
+- Keep PDF and printer behavior, maximum page count, config and Sumatra SHA256 verification unchanged. Do not test against production printers without explicit approval.
+
+## FP-004 — WebSocket migration (2026-12-04)
+- Confirmed in main: socket wakes the agent on messages, but engine still polls jobs every PollSeconds, sends HTTP heartbeat every 60 seconds, checks config/PDF commands every 15 seconds and update command every 30 seconds.
+- Related: Machine-Control PR #127, merge 51eb5536dc109cc4f8b0a986d82cffddb6460c90. Worker v2 requires explicit X-Print-Protocol: 2 and acknowledges validated heartbeat. Legacy notifications remain compatible; production deploy verification pending.
+- Prevent regression: only reduce HTTP polling after protocol v2 AND successful heartbeat acknowledgement; restore old HTTP cadence on failure, missing acknowledgement or disconnect. Use bounded/coalesced wake signals, reconnect backoff, immediate reconciliation on reconnect, periodic safety scans, and a single serial job consumer.
+- Old draft PR #1 is reference only, not safe to merge wholesale: it also changes Settings/tray restart behavior and enables readiness on negotiation alone. Keep migration scoped to socket/engine.
+- Preserve Rust platform identity in heartbeat. Never mark v2 production-ready from a code commit alone; require CI and real Windows network/fallback checks. Keep HTTP claims, results and package downloads. Measure HTTP, WebSocket and D1 usage separately.
+
+## FP-005 — Release token and update package separation
+- User reported missing GITHUB_PRINT_RELEASE_TOKEN warning in Machine-Control. Secret name was subsequently confirmed present, but access permissions/runtime behavior were not verified. Do not claim token works merely because it exists.
+- Rust and C# have different release assets. Never install a C# update into Rust or use a user-supplied executable URL. Preserve SHA256 verification and safe staging after job completion.
+- Rust-specific Admin update command remains separate work; existing auto-update path and update labels must be retained. Do not expose any GitHub token in logs or clients.
+
+## New incident template
+- ID/date JST, affected version, symptom, severity/status.
+- Reproduction and evidence; confirmed cause versus hypothesis.
+- Fix/PR/commit, compatibility and rollback.
+- Regression test, CI/build/release evidence, installed-device verification.
+- Prevention rule and remaining work. Append updates; never erase failed attempts or mark fixed without evidence.
+
+### FP-004 implementation update
+- Rust v2 socket and core on the dedicated branch: opt-in handshake, first acknowledgement gate, 60s heartbeat, 15s acknowledgement deadline, bounded coalesced wake hints, 5–60s reconnect backoff. Healthy v2 safety scans: jobs 120s, admin commands 300s. HTTP fallback retains configured PollSeconds and prior heartbeat/admin intervals. PDF tool status continues over HTTP every 60s. Unit tests cover acknowledgement gating and wake coalescing; Windows CI and end-to-end production verification pending. No new protocol for Rust remote update yet.

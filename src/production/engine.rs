@@ -130,6 +130,8 @@ impl Api{
    },
    Err(e)=>log(&format!("HEARTBEAT_FAILED: {e}")),
   }
+ }
+ pub fn pdf_status(&self){
   let installed=Config::base_dir().join("SumatraPDF.exe").is_file();
   if let Err(e)=self.post("api/print-agent/pdf-tool/status",json!({"installed":installed})){log(&e)}
  }
@@ -219,25 +221,66 @@ pub fn run(live:bool)->Result<(),String>{
  struct ActiveGuard(PathBuf);
  impl Drop for ActiveGuard {fn drop(&mut self){let _=fs::remove_file(&self.0);}}
  let _active_guard=ActiveGuard(active_path);
- let wake=super::socket::start(&c,id);
- log("Kết nối Machine-Control Rust --enable-live");
+ use super::socket::{JOB,CONFIG,PDF,UPDATE};
+ let connection=super::socket::start(&c,id);
+ log("Kết nối Machine-Control Rust --enable-live (WebSocket v2 ưu tiên)");
  let stop_file=Config::base_dir().join("rust-stop-request.flag");
- // Không xóa cờ dừng ở Core: nếu người dùng bấm Kết thúc ngay lúc khởi động,
- // tray đã gửi cờ; xóa ở đây sẽ làm thất lạc yêu cầu.
- // Đăng ký máy in trước khi nhận job hoặc thực hiện kiểm tra phụ chậm.
+ // Register before claiming jobs. HTTP remains authoritative until a v2 heartbeat is acknowledged.
  api.heartbeat(&c);
+ api.pdf_status();
  api.snapshot(&c);
  let mut last_heartbeat=Instant::now();
- let mut last_config=Instant::now()-Duration::from_secs(16);
- let mut last_pdf=Instant::now()-Duration::from_secs(16);
- let mut last_update=Instant::now()-Duration::from_secs(31);
+ let mut last_pdf_status=Instant::now();
+ let mut last_poll=Instant::now();
+ let mut last_config=Instant::now();
+ let mut last_pdf=Instant::now();
+ let mut last_update=Instant::now();
+ let mut drain=true;
+ let mut initial_admin=true;
+ let mut was_ready=false;
+ let mut socket_dead=false;
  loop{
   if stop_file.exists(){let _=fs::remove_file(&stop_file);log("Đã nhận lệnh thoát sau khi hoàn thành job");return Ok(())}
-  if last_heartbeat.elapsed()>=Duration::from_secs(60){api.heartbeat(&c);last_heartbeat=Instant::now()}
-  match api.poll(&c){Ok(true)=>continue,Ok(false)=>(),Err(e)=>log(&e)}
-  if last_config.elapsed()>=Duration::from_secs(15){api.config_command(&mut c);last_config=Instant::now()}
-  if last_pdf.elapsed()>=Duration::from_secs(15){api.sumatra_command();last_pdf=Instant::now()}
-  if last_update.elapsed()>=Duration::from_secs(30){api.update_command();last_update=Instant::now()}
-  let _=wake.recv_timeout(Duration::from_secs(c.poll_seconds));
+  let flags=connection.take();
+  let ready=!socket_dead&&connection.ready();
+  if was_ready&&!ready{
+   api.heartbeat(&c);
+   last_heartbeat=Instant::now();
+   drain=true;
+   initial_admin=true;
+   log("HTTP fallback restored");
+  }
+  was_ready=ready;
+  if !ready&&last_heartbeat.elapsed()>=Duration::from_secs(60){
+   api.heartbeat(&c);last_heartbeat=Instant::now();
+  }
+  // PDF installation status has its own HTTP endpoint; keep it current in both modes.
+  if last_pdf_status.elapsed()>=Duration::from_secs(60){
+   api.pdf_status();last_pdf_status=Instant::now();
+  }
+  let admin_interval=if ready{300}else{15};
+  if initial_admin||flags&CONFIG!=0||last_config.elapsed()>=Duration::from_secs(admin_interval){
+   api.config_command(&mut c);last_config=Instant::now();
+  }
+  if initial_admin||flags&PDF!=0||last_pdf.elapsed()>=Duration::from_secs(admin_interval){
+   api.sumatra_command();last_pdf=Instant::now();
+  }
+  if initial_admin||flags&UPDATE!=0||last_update.elapsed()>=Duration::from_secs(if ready{300}else{30}){
+   api.update_command();last_update=Instant::now();
+  }
+  initial_admin=false;
+  // Re-check stop before each claim, including when draining a long queue.
+  if stop_file.exists(){continue}
+  let interval=if ready{120}else{c.poll_seconds};
+  if drain||flags&JOB!=0||last_poll.elapsed()>=Duration::from_secs(interval){
+   drain=match api.poll(&c){Ok(more)=>more,Err(e)=>{log(&e);false}};
+   last_poll=Instant::now();
+   if drain{continue}
+  }
+  // Hints are coalesced; only the single core loop can claim or print jobs.
+  if socket_dead{thread::sleep(Duration::from_secs(1));}
+  else if matches!(connection.wake.recv_timeout(Duration::from_secs(1)),Err(std::sync::mpsc::RecvTimeoutError::Disconnected)){
+   socket_dead=true;log("WebSocket thread ended; HTTP fallback remains active");
+  }
  }
 }
