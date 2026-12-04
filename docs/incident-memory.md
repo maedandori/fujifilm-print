@@ -44,3 +44,6 @@ Persistent engineering memory. Read this file before changing production code. T
 - Fix/PR/commit, compatibility and rollback.
 - Regression test, CI/build/release evidence, installed-device verification.
 - Prevention rule and remaining work. Append updates; never erase failed attempts or mark fixed without evidence.
+
+### FP-004 implementation update
+- Rust v2 socket and core on the dedicated branch: opt-in handshake, first acknowledgement gate, 60s heartbeat, 15s acknowledgement deadline, bounded coalesced wake hints, 5–60s reconnect backoff. Healthy v2 safety scans: jobs 120s, admin commands 300s. HTTP fallback retains configured PollSeconds and prior heartbeat/admin intervals. PDF tool status continues over HTTP every 60s. Unit tests cover acknowledgement gating and wake coalescing; Windows CI and end-to-end production verification pending. No new protocol for Rust remote update yet.
