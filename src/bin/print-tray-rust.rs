@@ -39,7 +39,7 @@ fn tray_main() {
     Err(e)=>{production::log(&format!("Không tự kết nối: {e}"));None},
     Ok(())=>{
      let _=std::fs::remove_file(base.join("rust-stop-request.flag"));
-     match Command::new(std::env::current_exe().unwrap()).args(["--core","--enable-live"])
+     match Command::new(std::env::current_exe().unwrap()).args(["--core","--enable-live"]).env("FUJIFILM_TRAY_PID",std::process::id().to_string())
        .creation_flags(0x08000000).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn(){
         Ok(p)=>{production::log("Print Agent đã tự nhận lệnh. Đang gửi heartbeat tới Cloudflare.");Some(p)},
         Err(e)=>{production::log(&format!("Không mở được Core: {e}"));None}
@@ -67,7 +67,7 @@ fn tray_main() {
    if !exe.exists(){nwg::error_message("Fujifilm Rust","Không tìm thấy Print-Agent.exe.");return}
    if let Err(e)=check_local_config(&base){nwg::error_message("Chưa thể khởi động Agent",&e);return}
    let _=std::fs::remove_file(base.join("rust-stop-request.flag"));
-   match Command::new(exe).args(["--core","--enable-live"]).creation_flags(0x08000000).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn(){
+   match Command::new(exe).args(["--core","--enable-live"]).env("FUJIFILM_TRAY_PID",std::process::id().to_string()).creation_flags(0x08000000).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn(){
     Ok(mut proc)=>{
 
       match proc.try_wait(){

@@ -9,6 +9,9 @@ $files = @('Print-Agent.exe','Print-Settings.exe')
 $backup = Join-Path $Stage 'backup'
 $success = $false
 $trayStopped = $false
+$coreDrained = $false
+$ownsStop = $false
+$stopOwner = 'stop-for-update-' + [Guid]::NewGuid().ToString()
 $reason = ''
 function UpdateLog([string]$message) {
  try { Add-Content -LiteralPath (Join-Path $Target 'rust-update.log') -Encoding UTF8 -Value ("{0} {1}" -f (Get-Date -Format s),$message) } catch {}
@@ -24,36 +27,67 @@ function UpdateProgress([int]$percent,[string]$stage,[string]$message) {
   Move-Item -LiteralPath $tmp -Destination $dest
  } catch {}
 }
+$installLock = $null
+# Fail before any progress changes, drain, rollback or restart if another
+# installer owns the lock. The handle is released by Windows on process exit.
+try {
+ $installLock = [IO.File]::Open((Join-Path $Target 'rust-update-install.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+ [IO.File]::WriteAllText((Join-Path $Stage 'installer-ready'),'ready')
+} catch {
+ if($null -ne $installLock){$installLock.Dispose()}
+ exit 1
+}
 try {
  foreach($file in $files) {
   if(-not (Test-Path -LiteralPath (Join-Path $Stage $file) -PathType Leaf)) {
    throw "Update package missing $file"
   }
  }
- # Never interrupt a running print job: Core must exit gracefully first.
- $pidFile = Join-Path $Target 'rust-core-active.pid'
- if(Test-Path -LiteralPath $pidFile) {
-   $corePid = 0
-   if([int]::TryParse((Get-Content -LiteralPath $pidFile -Raw).Trim(),[ref]$corePid)) {
-     if(Get-Process -Id $corePid -ErrorAction SilentlyContinue) {
-       throw 'Core is still running; update deferred'
-     }
-   }
+ # Wait for the updater to exit before touching processes or files.
+ if($UpdaterPid -gt 0) {
+   try {Wait-Process -Id $UpdaterPid -Timeout 30 -ErrorAction SilentlyContinue} catch {}
+   if(Get-Process -Id $UpdaterPid -ErrorAction SilentlyContinue) {throw 'Updater is still running'}
  }
+ if(-not (Test-Path -LiteralPath (Join-Path $Stage 'installer-commit') -PathType Leaf)) {throw 'Updater handoff was not committed'}
+ # Validate Settings before draining the Core; never stop a printer merely
+ # because Settings is open or an archive failed to stage.
  UpdateProgress 91 'waiting-settings' 'Đang chờ đóng Print Settings để cài đặt an toàn...'
- # Do not terminate the Settings GUI or replace an EXE it may still be using.
  $closed = $false
  for($try=0;$try -lt 60;$try++) {
    if(-not (Get-Process -Name 'Print-Settings' -ErrorAction SilentlyContinue)) {$closed=$true;break}
    Start-Sleep -Seconds 2
  }
  if(-not $closed) {throw 'Print Settings still open; update deferred'}
+ if($TrayPid -le 0 -or -not (Get-Process -Id $TrayPid -ErrorAction SilentlyContinue)) {throw 'Tray process is no longer running'}
+ # The Core checks this flag only between jobs. Never overwrite an operator's
+ # existing stop request. The installer owns this unique request.
+ $pidFile = Join-Path $Target 'rust-core-active.pid'
+ $stopFile = Join-Path $Target 'rust-stop-request.flag'
+ $corePid = 0
+ if(Test-Path -LiteralPath $pidFile) {
+   if(-not [int]::TryParse((Get-Content -LiteralPath $pidFile -Raw).Trim(),[ref]$corePid)) {throw 'Invalid Core PID'}
+   if($corePid -gt 0 -and (Get-Process -Id $corePid -ErrorAction SilentlyContinue)) {
+     $stream = [IO.File]::Open($stopFile,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+     try {
+       $data = [Text.Encoding]::ASCII.GetBytes($stopOwner)
+       $stream.Write($data,0,$data.Length)
+     } finally {$stream.Dispose()}
+     $ownsStop = $true
+     UpdateProgress 92 'waiting' 'Đang chờ Print Agent hoàn thành job và dừng an toàn...'
+     for($try=0;$try -lt 300;$try++) {
+       if(-not (Get-Process -Id $corePid -ErrorAction SilentlyContinue)) {break}
+       Start-Sleep -Seconds 1
+     }
+     if(Get-Process -Id $corePid -ErrorAction SilentlyContinue) {throw 'Core is still running; update deferred'}
+     $coreDrained = $true
+   }
+ }
+ # Settings may have been reopened during the drain. If so, recover the
+ # tray/Core without replacing any executable.
+ if(Get-Process -Name 'Print-Settings' -ErrorAction SilentlyContinue) {throw 'Print Settings reopened; update deferred'}
  UpdateProgress 94 'installing' 'Đang sao lưu và thay thế hai EXE...'
  # Stop only the tray process. Do not stop unrelated C# apps.
  if($TrayPid -gt 0) {Stop-Process -Id $TrayPid -ErrorAction SilentlyContinue; $trayStopped=$true}
- if($UpdaterPid -gt 0) {
-   try {Wait-Process -Id $UpdaterPid -Timeout 30 -ErrorAction SilentlyContinue} catch {}
- }
  Start-Sleep -Milliseconds 600
  New-Item -ItemType Directory -Path $backup -Force | Out-Null
  foreach($file in $files) {
@@ -88,6 +122,29 @@ try {
  UpdateProgress 0 'error' ("Cập nhật bị hoãn hoặc thất bại: $reason")
  UpdateLog ("Automatic update deferred/failed, rollback attempted: $reason")
 } finally {
+ # Remove only the installer's own request if it has not been consumed.
+ # Do not restart a Core that is still printing.
+ if($ownsStop) {
+   try {
+     if((Test-Path -LiteralPath $stopFile) -and ((Get-Content -LiteralPath $stopFile -Raw) -eq $stopOwner)) {
+       Remove-Item -LiteralPath $stopFile -Force
+     } elseif($corePid -gt 0) {
+       # Core consumed the stop request; allow its normal exit to finish.
+       try {Wait-Process -Id $corePid -Timeout 10 -ErrorAction SilentlyContinue} catch {}
+     }
+     if($corePid -gt 0 -and -not (Get-Process -Id $corePid -ErrorAction SilentlyContinue)) {$coreDrained=$true}
+   } catch {UpdateLog "Stop request recovery failed: $_"}
+ }
+ if($coreDrained -and -not $trayStopped -and -not $success) {
+   # Restart the original tray/Core after a deferred install, only if the
+   # tray is still present and the Core actually exited.
+   if($TrayPid -gt 0 -and (Get-Process -Id $TrayPid -ErrorAction SilentlyContinue)) {
+     try {
+       Stop-Process -Id $TrayPid -ErrorAction Stop
+       $trayStopped=$true
+     } catch {UpdateLog "Tray recovery failed: $_"}
+   }
+ }
  # Never alter config.ini, agent-id.txt, xlsx, job state or PDF files.
  if($success -or $trayStopped) {
    $agent=Join-Path $Target 'Print-Agent.exe'
@@ -99,4 +156,5 @@ try {
    UpdateProgress 100 'completed' 'Cập nhật thành công, Print Agent đã được khởi động lại'
    try {Remove-Item -LiteralPath $Stage -Recurse -Force -ErrorAction SilentlyContinue} catch {}
  }
+ if($null -ne $installLock){$installLock.Dispose()}
 }

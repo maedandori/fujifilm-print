@@ -179,10 +179,17 @@ impl Api{
   if dest.exists(){let _=fs::remove_file(tmp);}else{fs::rename(tmp,dest).map_err(|e|e.to_string())?;}Ok(())
  }
  pub fn update_command(&self){
-  let Ok(Some(cmd))=self.get("api/print-agent/update/command")else{return};
-  if cmd["update"]==true{
-   // Không áp dụng gói C# lên Rust. Cần release manifest Rust riêng để tránh hỏng chương trình.
-   let _=self.post("api/print-agent/update/command/result",json!({"status":"failed","error":"Rust test: không thể áp dụng gói cập nhật dành cho C#; cần manifest Rust riêng"}));
+  // Reuse existing UPDATE wake and safety scan without waiting on network or
+  // downloading inside the printing loop. The updater itself owns both locks.
+  #[cfg(windows)]
+  {
+   use std::os::windows::process::CommandExt;
+   let Some(pid)=std::env::var("FUJIFILM_TRAY_PID").ok().and_then(|v|v.parse::<u32>().ok()).filter(|v|*v>0) else{return};
+   let Ok(exe)=std::env::current_exe() else{return};
+   if let Err(e)=Command::new(exe).args(["--update-check","--remote-check","--tray-pid"]).arg(pid.to_string())
+      .creation_flags(0x08000000).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn(){
+    log(&format!("Remote Rust updater launch failed: {e}"));
+   }
   }
  }
  pub fn report_job(&self,id:&str,status:&str,error:Option<String>){
