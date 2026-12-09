@@ -7,7 +7,7 @@ pub mod app {
     const REPO: &str="https://api.github.com/repos/maedandori/fujifilm-print/releases/latest";
     const FILES: [&str;2] = ["Print-Agent.exe", "Print-Settings.exe"];
     fn log(s:&str){let path=std::env::current_exe().unwrap().parent().unwrap().join("rust-update.log");
-        use std::io::Write;if let Ok(mut f)=fs::OpenOptions::new().create(true).append(true).open(path){let _=writeln!(f,"{s}");}}
+        let _=crate::production::append_agent_log(&path,&format!("{s}\n"),1024*1024,3);}
     // Trang Settings đọc trạng thái tại thư mục ứng dụng. Phần trăm tải là byte thực nhận.
     fn progress(percent:u8,stage:&str,message:&str){
         let Ok(dir)=executable_dir() else{return};

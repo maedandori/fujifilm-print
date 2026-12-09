@@ -17,7 +17,7 @@ fn hide_child_window(_cmd:&mut Command){}
 pub fn pdf_output(c:&Config,j:&Job)->Result<(),String>{
  j.check()?;let template=c.path(&c.template_path);
  if !template.is_file()||template.extension().and_then(|x|x.to_str()).map_or(true,|x|!x.eq_ignore_ascii_case("xlsx")){return Err(format!("Không tìm thấy file XLSX: {}",template.display()))}
- let folder=if c.pdf_output_path.trim().is_empty(){std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(||Config::base_dir()).join("Documents").join("Machine-Control-PDF")}else{let p=PathBuf::from(&c.pdf_output_path);if !p.is_absolute(){return Err("PdfOutputPath phải là đường dẫn tuyệt đối".into())}p};
+ let folder=super::housekeeping::pdf_dir(c)?;
  fs::create_dir_all(&folder).map_err(|e|e.to_string())?;
  let mode=if c.print_mode=="printer"{"pdfprint"}else{&c.print_mode};
  let printer=if mode=="pdfprint"{Some(resolve_sumatra(c)?)}else{None};
@@ -242,12 +242,18 @@ pub fn run(live:bool)->Result<(),String>{
  let mut last_config=Instant::now();
  let mut last_pdf=Instant::now();
  let mut last_update=Instant::now();
+ let mut last_cleanup:Option<Instant>=None;
  let mut drain=true;
  let mut initial_admin=true;
  let mut was_ready=false;
  let mut socket_dead=false;
  loop{
   if stop_file.exists(){let _=fs::remove_file(&stop_file);log("Đã nhận lệnh thoát sau khi hoàn thành job");return Ok(())}
+  // Serial Core loop: housekeeping only between jobs, never inside PDF export or submission.
+  if last_cleanup.is_none_or(|t|t.elapsed()>=Duration::from_secs(86400)){
+   last_cleanup=Some(Instant::now());
+   if let Ok(folder)=super::housekeeping::pdf_dir(&c){let (files,bytes)=super::housekeeping::clean_pdfs(&folder,std::time::SystemTime::now());if files>0{log(&format!("PDF_CLEANUP files={files} bytes={bytes}"));}}
+  }
   let flags=connection.take();
   let ready=!socket_dead&&connection.ready();
   if was_ready&&!ready{
