@@ -14,7 +14,29 @@ $ownsStop = $false
 $stopOwner = 'stop-for-update-' + [Guid]::NewGuid().ToString()
 $reason = ''
 function UpdateLog([string]$message) {
- try { Add-Content -LiteralPath (Join-Path $Target 'rust-update.log') -Encoding UTF8 -Value ("{0} {1}" -f (Get-Date -Format s),$message) } catch {}
+ # Match Rust writer's lock and exact numbered archive names.
+ $path=Join-Path $Target 'rust-update.log'
+ $lock=$null
+ try {
+   $lock=[IO.File]::Open(($path+'.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+   foreach($p in @($path,($path+'.1'),($path+'.2'),($path+'.3'))){
+     if(Test-Path -LiteralPath $p){
+       $item=Get-Item -LiteralPath $p -Force
+       if($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){return}
+       if($p -ne $path -and $item.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddDays(-7)){Remove-Item -LiteralPath $p -Force -ErrorAction Stop}
+     }
+   }
+   if($message.Length -gt 16000){$message=$message.Substring(0,16000)}
+   $line=("{0} {1}" -f (Get-Date -Format s),$message)
+   if((Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path).Length+[Text.Encoding]::UTF8.GetByteCount($line)+5 -gt 1MB)){
+     if(Test-Path -LiteralPath ($path+'.3')){Remove-Item -LiteralPath ($path+'.3') -Force -ErrorAction Stop}
+     for($n=2;$n -ge 1;$n--){
+       if(Test-Path -LiteralPath ($path+'.'+$n)){Move-Item -LiteralPath ($path+'.'+$n) -Destination ($path+'.'+($n+1)) -ErrorAction Stop}
+     }
+     Move-Item -LiteralPath $path -Destination ($path+'.1') -ErrorAction Stop
+   }
+   Add-Content -LiteralPath $path -Encoding UTF8 -Value $line
+ } catch {} finally {if($lock){$lock.Dispose()}}
 }
 function UpdateProgress([int]$percent,[string]$stage,[string]$message) {
  try {
