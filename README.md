@@ -97,3 +97,6 @@ Các chức năng đã có mã nguồn: đọc INI và agent-id.txt, JSON cards/
 **Phụ thuộc:** Excel 2013 để xuất PDF, SumatraPDF để in, driver Windows và PowerShell 5.1. EXE chưa ký số có thể hiện cảnh báo SmartScreen.
 
 **Kiểm thử:** Cần xác minh build GitHub Actions Success và kiểm tra thực tế trên Windows. Chưa xác nhận in giấy thật hoặc update xuyên phiên bản.
+
+## Automatic housekeeping
+The operational log and updater log rotate at 1 MiB with up to three numbered archives, expiring after seven days on the next write. A pre-existing oversized log may remain in its numbered archive until aged out. The running Core checks the configured PDF output folder at startup and daily between jobs: only regular `print-<UUID-v4>.pdf` files with a valid PDF signature and last modification at least seven days old are eligible, including PDF-only output. Other PDFs, Excel templates, print job state, agent identity, configuration, unrelated files and locked PDFs are preserved. No recursive deletion or network request is added. Unidentified legacy staging folders or failed-install backups remain for recovery; successful installers already delete their own staging directory. Windows CI and real-device validation are required.
