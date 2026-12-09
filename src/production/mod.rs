@@ -1,6 +1,7 @@
 pub mod status;
 pub mod socket;
 pub mod engine;
+pub mod housekeeping;
 use serde::{Deserialize,Serialize};
 use std::{collections::BTreeMap,fs,path::{Path,PathBuf}};
 
@@ -97,9 +98,9 @@ fn remove_log_if_exists(path:&Path)->std::io::Result<()>{
  match fs::remove_file(path){Ok(())=>Ok(()),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e)}
 }
 fn move_log_if_exists(from:&Path,to:&Path)->std::io::Result<()>{
- match fs::metadata(from){Ok(m) if m.is_file()=>fs::rename(from,to),Ok(_)=>Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"Log backup is not a file")),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e)}
+ match fs::symlink_metadata(from){Ok(m) if m.is_file()&&!m.file_type().is_symlink()=>fs::rename(from,to),Ok(_)=>Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"Log backup is not a file")),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e)}
 }
-fn append_agent_log(path:&Path,line:&str,limit:u64,backups:usize)->std::io::Result<()>{
+pub(crate) fn append_agent_log(path:&Path,line:&str,limit:u64,backups:usize)->std::io::Result<()>{
  use std::io::Write;
  // Core, tray, Settings and socket threads may log concurrently. On Windows
  // hold an exclusive file handle for the entire metadata/rotation/append
@@ -115,6 +116,11 @@ fn append_agent_log(path:&Path,line:&str,limit:u64,backups:usize)->std::io::Resu
   LOCK.lock().map_err(|_|std::io::Error::new(std::io::ErrorKind::Other,"Log lock poisoned"))?
  };
  if limit<64||backups==0{return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"Invalid rotation limits"))}
+ // Expire only the exact numbered archives, not the active log.
+ for n in 1..=backups{
+  let p=log_backup(path,n);
+  if fs::symlink_metadata(&p).is_ok_and(|m|m.is_file()&&!m.file_type().is_symlink()&&m.modified().ok().and_then(|t|std::time::SystemTime::now().duration_since(t).ok()).is_some_and(|d|d>=std::time::Duration::from_secs(7*86400))){let _=fs::remove_file(p);}
+ }
  // Bound individual messages without breaking UTF-8.
  let bounded=if line.len() as u64>limit{
   let suffix=" ... [truncated]\n";
@@ -122,7 +128,7 @@ fn append_agent_log(path:&Path,line:&str,limit:u64,backups:usize)->std::io::Resu
   while !line.is_char_boundary(end){end-=1;}
   format!("{}{}", &line[..end],suffix)
  }else{line.to_owned()};
- let size=match fs::metadata(path){Ok(m)=>m.len(),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>0,Err(e)=>return Err(e)};
+ let size=match fs::symlink_metadata(path){Ok(m) if m.is_file()&&!m.file_type().is_symlink()=>m.len(),Ok(_)=>return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"Not a regular log")),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>0,Err(e)=>return Err(e)};
  if size>0&&size.saturating_add(bounded.len() as u64)>limit{
   // Rename only exact owned log names. If a viewer locks a file, do not
   // append past the limit or delete the current log to force rotation.
