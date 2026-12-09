@@ -172,6 +172,16 @@ use super::*;
  assert_eq!(fs::read_to_string(dir.join("config.ini")).unwrap(),"preserved");
  fs::remove_dir_all(dir).unwrap();
 }
+#[test]fn expired_archives_removed_without_touching_unrelated_files(){
+ let dir=std::env::temp_dir().join(format!("print-log-expiry-{}",uuid::Uuid::new_v4()));
+ fs::create_dir(&dir).unwrap();let path=dir.join("rust-update.log");
+ let archive=log_backup(&path,1);fs::write(&archive,"old").unwrap();
+ fs::File::options().write(true).open(&archive).unwrap().set_modified(std::time::SystemTime::now()-std::time::Duration::from_secs(8*86400)).unwrap();
+ fs::write(dir.join("manual.log"),"keep").unwrap();
+ append_agent_log(&path,"latest\n",64,3).unwrap();
+ assert!(!archive.exists());assert!(dir.join("manual.log").exists());assert_eq!(fs::read_to_string(&path).unwrap(),"latest\n");
+ fs::remove_dir_all(dir).unwrap();
+}
 #[test]fn agent_log_limits_large_utf8_entries(){
  let dir=std::env::temp_dir().join(format!("print-log-utf8-{}",uuid::Uuid::new_v4()));
  fs::create_dir(&dir).unwrap();
