@@ -5,7 +5,7 @@ pub mod housekeeping;
 use serde::{Deserialize,Serialize};
 use std::{collections::BTreeMap,fs,path::{Path,PathBuf}};
 
-#[derive(Debug,Clone)]
+#[derive(Debug,Clone,Deserialize,Serialize)]
 pub struct Config {
  pub api_base_url:String,pub agent_token:String,pub printer_name:String,pub printer_display_name:String,
  pub template_path:String,pub pdf_output_path:String,pub pdf_printer_exe:String,pub print_mode:String,

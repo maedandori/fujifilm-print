@@ -182,7 +182,7 @@ fn read_update_progress() -> Option<(u32,String)> {
 }
 
 #[cfg(windows)]
-fn main() {
+fn legacy_main() {
     use native_windows_gui as nwg;
     use production::Config;
     use std::{rc::Rc, sync::mpsc};
@@ -365,5 +365,24 @@ fn main() {
     nwg::dispatch_thread_events();
     nwg::unbind_event_handler(&callback);
 }
+#[cfg(all(windows, feature="settings-tauri"))]
+#[path = "support/settings_tauri.rs"]
+mod settings_tauri;
+
+#[cfg(windows)]
+fn main() {
+    #[cfg(feature="settings-tauri")]
+    if !std::env::args_os().any(|arg| arg == "--native") {
+        match settings_tauri::run() {
+            Ok(()) => return,
+            Err(err) => {
+                if std::env::args_os().any(|arg| arg == "--tauri-smoke-test"){std::process::exit(1)}
+                production::log(&format!("Settings Tauri unavailable, using native UI: {err}"))
+            },
+        }
+    }
+    legacy_main();
+}
+
 #[cfg(not(windows))]
 fn main(){eprintln!("Print Settings Rust chỉ chạy trên Windows");}

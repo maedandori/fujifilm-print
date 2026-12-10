@@ -250,6 +250,51 @@ pub mod app {
             }
         }
     }
+    // The Settings button uses the same checksum, package, locks and safe job
+    // drain as Tray. Exit 10 means the installer accepted staging and will wait
+    // for the Settings window to close. No forced Settings/process termination.
+    pub fn manual_settings_update(args:&[String])->i32{
+        let result=(||->Result<i32,String>{
+            let dir=executable_dir()?;
+            let expected=args.iter().position(|x| x=="--tray-pid")
+                .and_then(|i|args.get(i+1)).and_then(|s|s.parse::<u32>().ok())
+                .filter(|&n|n>0).ok_or("Print Agent tray is not running")?;
+            let _prepare=match update_locks(&dir){Ok(lock)=>lock,Err(_)=>return Ok(11)};
+            if !settings_tray_running(&dir,expected){return Err("Print Agent tray is not running".into())}
+            Ok(if check_locked(expected,&dir,None)? {10}else{0})
+        })();
+        match result{
+            Ok(code)=>code,
+            Err(e)=>{progress(0,"error",&format!("Cập nhật thất bại: {e}"));log(&format!("Manual Settings update: {e}"));1}
+        }
+    }
+
+    fn settings_tray_running(dir:&Path,pid:u32)->bool{
+        use std::{ffi::c_void,os::windows::fs::OpenOptionsExt};
+        let file_pid=fs::read_to_string(dir.join("rust-settings-tray.pid")).ok()
+            .and_then(|s|s.trim().parse::<u32>().ok());
+        if file_pid!=Some(pid){return false}
+        let lock=fs::OpenOptions::new().read(true).share_mode(0)
+            .open(dir.join("rust-settings-tray.lock"));
+        if !matches!(lock, Err(e) if e.raw_os_error()==Some(32)){return false}
+        #[link(name="kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(access:u32,inherit:i32,pid:u32)->*mut c_void;
+            fn QueryFullProcessImageNameW(handle:*mut c_void,flags:u32,sub:*mut u16,len:*mut u32)->i32;
+            fn CloseHandle(handle:*mut c_void)->i32;
+        }
+        let handle=unsafe{OpenProcess(0x1000,0,pid)};
+        if handle.is_null(){return false}
+        let mut name=vec![0u16;32768];
+        let mut len=name.len() as u32;
+        let found=unsafe{QueryFullProcessImageNameW(handle,0,name.as_mut_ptr(),&mut len)};
+        unsafe{CloseHandle(handle);}
+        if found==0{return false}
+        let expected=std::env::current_exe().ok().map(|p|p.to_string_lossy().into_owned());
+        let actual=String::from_utf16_lossy(&name[..len as usize]);
+        expected.is_some_and(|p|p.eq_ignore_ascii_case(&actual))
+    }
+
     pub fn check(tray_pid:u32)->Result<bool,String>{
         let dir=executable_dir()?;
         let _prepare=match update_locks(&dir){Ok(lock)=>lock,Err(_)=>return Ok(false)};
