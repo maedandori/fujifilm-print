@@ -6,9 +6,11 @@ if(-not $Source){
 $tokens=$null;$errors=$null
 $ast=[System.Management.Automation.Language.Parser]::ParseInput($Source,[ref]$tokens,[ref]$errors)
 if($errors.Count -ne 0){throw ($errors | Out-String)}
-$fn=$ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-SheetLabelNumber'},$true)
-if($null -eq $fn){throw 'Missing production numbering function'}
-. ([scriptblock]::Create($fn.Extent.Text))
+foreach($name in @('Get-SheetLabelNumber','Get-LocalCutStackNumber')){
+ $fn=$ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
+ if($null -eq $fn){throw "Missing production numbering function: $name"}
+ . ([scriptblock]::Create($fn.Extent.Text))
+}
 function Assert-Value($Actual,[string]$Expected){
  if([string]$Actual -cne $Expected){throw "Expected '$Expected', got '$Actual'"}
 }
@@ -17,12 +19,16 @@ $final=[pscustomobject]@{isFinal=$true}
 for($page=0;$page -lt 10;$page++){
  for($slot=0;$slot -lt 8;$slot++){
   $card=if($page -eq 9 -and $slot -eq 7){$final}else{$normal}
-  $expected=if($slot -eq 0){[string]($page+1)}elseif($page -eq 9 -and $slot -eq 7){'(完)'}else{''}
-  Assert-Value (Get-SheetLabelNumber 1 $page $slot $card) $expected
+  $expected=[string](1+$slot*10+$page)
+  if($card.isFinal){$expected+='(完)'}
+  $number=Get-LocalCutStackNumber 1 80 ($page*8+$slot)
+  Assert-Value (Get-SheetLabelNumber $number $card) $expected
  }
 }
-Assert-Value (Get-SheetLabelNumber 5 1 0 $final) '6(完)'
-Assert-Value (Get-SheetLabelNumber 10 0 0 $normal) '10'
-Assert-Value (Get-SheetLabelNumber 10 0 1 $null) ''
-Assert-Value (Get-SheetLabelNumber 11 0 0 $normal) '11'
-Write-Output 'A4 numbering: 84 assertions passed; no Excel or printer opened.'
+Assert-Value (Get-SheetLabelNumber 80 $final) '80(完)'
+Assert-Value (Get-SheetLabelNumber 0 $null) ''
+Assert-Value (Get-LocalCutStackNumber 1 9 8) '2'
+Assert-Value (Get-LocalCutStackNumber 1 9 7) '9'
+Assert-Value (Get-LocalCutStackNumber 5 9 0) '5'
+Assert-Value (Get-LocalCutStackNumber 5 9 1) '7'
+Write-Output 'A4 cut-stack numbering: 86 assertions passed; no Excel or printer opened.'
