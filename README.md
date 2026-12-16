@@ -102,18 +102,8 @@ Các chức năng đã có mã nguồn: đọc INI và agent-id.txt, JSON cards/
 The operational log and updater log rotate at 1 MiB with up to three numbered archives, expiring after seven days on the next write. A pre-existing oversized log may remain in its numbered archive until aged out. The running Core checks the configured PDF output folder at startup and daily between jobs: only regular `print-<UUID-v4>.pdf` files with a valid PDF signature and last modification at least seven days old are eligible, including PDF-only output. Other PDFs, Excel templates, print job state, agent identity, configuration, unrelated files and locked PDFs are preserved. No recursive deletion or network request is added. Unidentified legacy staging folders or failed-install backups remain for recovery; successful installers already delete their own staging directory. Windows CI and real-device validation are required.
 
 
-## A4 numbering verification on WSL2
+## A4 numbering verification on the native Windows runner
 
-The A4 change numbers only the first card on each physical sheet, carries the
-number across PDF chunks and copies, and leaves the existing final-card
-marker untouched. The production Excel template and Worker API are unchanged.
+The A4 change numbers only the first card on each physical sheet, carries the number across PDF chunks and copies, and leaves the existing final-card marker untouched. The production Excel template and Worker API are unchanged.
 
-For the WSL2 runner, Windows PowerShell interop and a Windows x64 MSVC Rust
-toolchain must be installed under the runner's Windows account. From the
-checked-out candidate, run `bash scripts/build-agent-from-wsl.sh`.
-It builds a native Windows Agent EXE using a temporary directory containing
-only committed files, performs Windows unit tests, checks the PE header and
-SHA-256, and keeps the candidate in the runner's temporary directory. It
-does not print, install, publish, or change existing agents. The complete
-two-EXE update package remains a separate release operation. No hosted
-runner is used unless explicitly authorized through the manual workflow.
+Fujifilm Print uses the repository's self-hosted Windows x64 runner HONSYA163, not the Machine-Control WSL2 runner. Rust MSVC and Visual Studio Build Tools must be available to its service account. PR CI tests numbering without opening Excel or a printer, builds the two Windows EXEs and checks the ZIP and SHA-256. Builds do not publish automatically. A release requires the explicit `publish_release` input on main. Production installation and actual PDF/printing validation remain separate.
