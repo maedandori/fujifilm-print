@@ -4,13 +4,56 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      allow_hosted_release:
+        description: 'Explicitly authorize Windows GitHub-hosted release build'
+        type: boolean
+        default: false
 concurrency:
   group: rust-two-exe-${{ github.ref }}
   cancel-in-progress: true
 permissions:
   contents: write
 jobs:
+  verify-wsl2:
+    name: Verify A4 numbering on HONSYA163-WSL2
+    runs-on: [self-hosted, Linux, X64, wsl2, honsya163]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Rust toolchain (no sudo)
+        shell: bash
+        run: |
+          if ! command -v cargo >/dev/null; then
+            if [ -f "$HOME/.cargo/env" ]; then
+              source "$HOME/.cargo/env"
+            else
+              echo "::error::Rust is not installed on the WSL2 runner"
+              exit 1
+            fi
+          fi
+          echo "$(dirname "$(command -v cargo)")" >> "$GITHUB_PATH"
+          rustc --version
+          cargo --version
+      - name: Test Agent numbering and existing regressions
+        shell: bash
+        run: cargo test --bin print-tray-rust --features agent-icon
+      - name: Test production PowerShell numbering without Excel
+        shell: bash
+        run: |
+          if command -v pwsh >/dev/null; then
+            pwsh -NoProfile -NonInteractive -File scripts/test-sheet-numbering.ps1
+          elif command -v powershell.exe >/dev/null; then
+            encoded=$(python3 -c 'import base64,pathlib; t=pathlib.Path("scripts/test-sheet-numbering.ps1").read_text(encoding="utf-8-sig"); s=base64.b64encode(pathlib.Path("scripts/export-excel-pdf.ps1").read_bytes()).decode(); c="& {\n"+t+"\n} -Source ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\x27"+s+"\x27)))"; print(base64.b64encode(c.encode("utf-16le")).decode())')
+            powershell.exe -NoProfile -NonInteractive -EncodedCommand "$encoded"
+          else
+            echo "::error::PowerShell unavailable on WSL2; PDF numbering test cannot run"
+            exit 1
+          fi
   build:
+    # A hosted runner is only permitted after explicit manual authorization.
+    if: github.event_name == 'workflow_dispatch' && inputs.allow_hosted_release && github.ref == 'refs/heads/main'
     name: Build và kiểm thử Print Agent + Print Settings
     runs-on: windows-2022
     env:
@@ -22,6 +65,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Kiểm thử Agent có icon máy in
         run: cargo test --release --bin print-tray-rust --features agent-icon
+      - name: Test A4 numbering with Windows PowerShell
+        shell: powershell
+        run: |
+          $source=[IO.File]::ReadAllText((Join-Path (Get-Location) 'scripts/test-sheet-numbering.ps1'),[Text.Encoding]::UTF8)
+          $production=[IO.File]::ReadAllText((Join-Path (Get-Location) 'scripts/export-excel-pdf.ps1'),[Text.Encoding]::UTF8)
+          & ([scriptblock]::Create($source)) -Source $production
       - name: Kiểm thử Settings có icon bánh răng
         run: cargo test --release --bin print-settings-rust --features settings-icon
       - name: Kiem tra cu phap 2 script tren Windows PowerShell 5.1

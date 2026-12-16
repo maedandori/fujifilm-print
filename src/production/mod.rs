@@ -179,8 +179,9 @@ use super::*;
 }
 #[test]fn pdf_script_numbers_only_first_card_and_retains_final_marker(){
  let script=include_str!("../../scripts/export-excel-pdf.ps1");
- assert!(script.contains("if($i -eq 0){$number=[string]([int]$job.startNumber+$page)}"));
- assert!(script.contains("if($card.isFinal){$number+='(完)'}"));
+ assert!(script.contains("if($Slot -eq 0){$number=[string]($StartNumber+$Page)}"));
+ assert!(script.contains("if($Card.isFinal){$number+='(完)'}"));
+ assert!(script.contains("$number=Get-SheetLabelNumber ([int]$job.startNumber) $page $i $card"));
  assert!(!script.contains("$job.startNumber+$index"));
 }
 #[test]fn agent_log_rotates_and_retains_three_backups(){
