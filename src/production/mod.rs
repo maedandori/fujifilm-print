@@ -73,10 +73,22 @@ impl Job{
   Ok(())
  }
  pub fn part(&self,offset:usize,count:usize,copy:usize)->Self{let mut j=self.clone();j.job_id=format!("{}_part_{}_copy_{}",self.job_id,offset/count.max(1)+1,copy+1);j.copies=1;
- // A part begins on an A4 boundary (8 cards). Continue sheet numbering
- // across PDF chunks and physical copies, not across individual cards.
- j.start_number+=copy*self.cards.len().div_ceil(8).max(1)+offset/8;
+ // Numbering is supplied separately by the full-job planner, not reset
+ // by each PDF chunk. Keep the original startNumber in the local payload.
  j.cards=self.cards.iter().skip(offset).take(count).cloned().collect();j}
+ // Traverse the printed stack by slot, then by physical sheet. Compact
+ // numbering excludes empty cells on the final partial sheet of each copy.
+ pub fn label_numbers_for_part(&self,offset:usize,count:usize,copy:usize)->Vec<usize>{
+  let n=self.cards.len();
+  let full=n/8;
+  let tail=n%8;
+  (offset..offset.saturating_add(count).min(n)).map(|index|{
+   let slot=index%8;
+   let page=index/8;
+   let per_slot=full+usize::from(slot<tail);
+   self.start_number+self.copies*(slot*full+slot.min(tail))+copy*per_slot+page
+  }).collect()
+ }
 }
 pub fn agent_id()->Result<String,String>{let p=Config::base_dir().join("agent-id.txt");if p.exists(){let s=fs::read_to_string(&p).map_err(|e|e.to_string())?;let t=s.trim();if uuid::Uuid::parse_str(t).is_ok(){return Ok(t.into())}return Err("agent-id.txt không hợp lệ; không tự thay mã thiết bị".into())}let id=uuid::Uuid::new_v4().to_string();fs::write(&p,&id).map_err(|e|e.to_string())?;Ok(id)}
 const AGENT_LOG_LIMIT:u64=1024*1024;
@@ -157,32 +169,42 @@ pub fn log(message:&str){
 use super::*;
 #[test]fn parse_source_sample(){let j=Job::parse(include_str!("../../sample-job.json")).unwrap();assert!(j.cards.len()>0);}
 #[test]fn default_settings(){assert!(Config::default().check().is_ok());}
-#[test]fn sheet_numbering_continues_across_chunks_and_copies(){
+#[test]fn ten_sheets_number_every_slot_in_cut_stack_order(){
  let mut job=Job::parse(include_str!("../../sample-job.json")).unwrap();
- let card=job.cards[0].clone();
- job.cards=vec![card;80];job.copies=2;
+ job.cards=vec![job.cards[0].clone();80];
  job.cards.last_mut().unwrap().is_final=true;
- let first=job.part(0,24,0);
- let second=job.part(24,24,0);
- let last=job.part(72,24,0);
- assert_eq!((first.start_number,second.start_number,last.start_number),(1,4,10));
- assert_eq!(last.cards.len(),8);
- assert!(last.cards.last().unwrap().is_final);
- assert_eq!(job.part(0,24,1).start_number,11);
- assert_eq!(job.part(72,24,1).start_number,20);
- job.cards.truncate(9);job.start_number=5;
- assert_eq!(job.part(0,8,0).start_number,5);
- assert_eq!(job.part(8,8,0).start_number,6);
- assert_eq!(job.part(0,8,1).start_number,7);
- job.cards.truncate(1);job.start_number=1;
- assert_eq!(job.part(0,8,9).start_number,10);
+ assert_eq!(job.label_numbers_for_part(0,8,0),vec![1,11,21,31,41,51,61,71]);
+ assert_eq!(job.label_numbers_for_part(8,8,0),vec![2,12,22,32,42,52,62,72]);
+ assert_eq!(job.label_numbers_for_part(72,8,0),vec![10,20,30,40,50,60,70,80]);
+ let all=job.label_numbers_for_part(0,80,0);
+ let split:Vec<_>=(0..80).step_by(24).flat_map(|o|job.label_numbers_for_part(o,24,0)).collect();
+ assert_eq!(all,split);
+ assert!(job.part(72,24,0).cards.last().unwrap().is_final);
+ let mut sorted=all;sorted.sort_unstable();assert_eq!(sorted,(1..=80).collect::<Vec<_>>());
 }
-#[test]fn pdf_script_numbers_only_first_card_and_retains_final_marker(){
+#[test]fn cut_stack_numbering_partial_pages_copies_and_start_number(){
+ let mut job=Job::parse(include_str!("../../sample-job.json")).unwrap();
+ job.cards=vec![job.cards[0].clone();9];job.copies=2;job.start_number=5;
+ assert_eq!(job.label_numbers_for_part(0,8,0),vec![5,9,11,13,15,17,19,21]);
+ assert_eq!(job.label_numbers_for_part(8,8,0),vec![6]);
+ assert_eq!(job.label_numbers_for_part(0,8,1),vec![7,10,12,14,16,18,20,22]);
+ assert_eq!(job.label_numbers_for_part(8,8,1),vec![8]);
+ for n in 0..=80{
+  job.cards=vec![Card{name:String::new(),color:String::new(),quantity:String::new(),is_final:false};n];
+  for copies in [1,2,3]{
+   job.copies=copies;
+   let mut all:Vec<_>=(0..copies).flat_map(|c|job.label_numbers_for_part(0,n,c)).collect();
+   all.sort_unstable();assert_eq!(all,(5..5+n*copies).collect::<Vec<_>>());
+  }
+ }
+}
+#[test]fn pdf_script_uses_explicit_global_numbers_and_final_marker(){
  let script=include_str!("../../scripts/export-excel-pdf.ps1");
- assert!(script.contains("if($Slot -eq 0){$number=[string]($StartNumber+$Page)}"));
+ assert!(script.contains("$job.labelNumbers"));
  assert!(script.contains("if($Card.isFinal){$number+='(完)'}"));
- assert!(script.contains("$number=Get-SheetLabelNumber ([int]$job.startNumber) $page $i $card"));
- assert!(!script.contains("$job.startNumber+$index"));
+ assert!(script.contains("$number=Get-SheetLabelNumber $labelNumber $card"));
+ let engine=include_str!("engine.rs");
+ assert!(engine.contains("j.label_numbers_for_part(offset,per,copy)"));
 }
 #[test]fn agent_log_rotates_and_retains_three_backups(){
  let dir=std::env::temp_dir().join(format!("print-log-test-{}",uuid::Uuid::new_v4()));

@@ -6,12 +6,19 @@ param(
 $ErrorActionPreference='Stop'
 $excel=$null; $book=$null; $base=$null
 function Release-Com($obj) { if($null -ne $obj) { try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($obj) } catch {} } }
-function Get-SheetLabelNumber([int]$StartNumber,[int]$Page,[int]$Slot,$Card) {
+function Get-SheetLabelNumber([int]$LabelNumber,$Card) {
  if($null -eq $Card){return ''}
- $number=''
- if($Slot -eq 0){$number=[string]($StartNumber+$Page)}
+ if($LabelNumber -lt 1){throw 'Invalid label number'}
+ $number=[string]$LabelNumber
  if($Card.isFinal){$number+='(完)'}
  return $number
+}
+function Get-LocalCutStackNumber([int]$StartNumber,[int]$CardCount,[int]$Index) {
+ $slot=$Index%8
+ $full=[int][Math]::Floor($CardCount/8.0)
+ $tail=$CardCount%8
+ $page=[int][Math]::Floor($Index/8.0)
+ return ($StartNumber+$slot*$full+[Math]::Min($slot,$tail)+$page)
 }
 try {
  $job=Get-Content -LiteralPath $JobFile -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -29,6 +36,11 @@ try {
  $quantities=@('B16','H16','N16','T16','B40','H40','N40','T40')
  $numbers=@('E20','K20','Q20','W20','E44','K44','Q44','W44')
  $cards=@($job.cards)
+ # Internal Rust payload includes numbering across the whole job, including
+ # PDF chunks and copies. Direct script invocations use the local stack.
+ $hasGlobalNumbers=$null -ne $job.PSObject.Properties['labelNumbers']
+ $labelNumbers=@($job.labelNumbers)
+ if($hasGlobalNumbers -and $labelNumbers.Count -ne $cards.Count){throw 'Invalid labelNumbers count'}
  $pages=[Math]::Max(1,[int][Math]::Ceiling($cards.Count/8.0))
  for($page=0;$page -lt $pages;$page++){
   $sheet=$null
@@ -41,8 +53,11 @@ try {
     $name=if($null -ne $card){[string]$card.name}else{''}
     $color=if($null -ne $card){[string]$card.color}else{''}
     $qty=if($null -ne $card){[string]$card.quantity}else{''}
-    # Number only E20; preserve the final marker on its own card.
-    $number=Get-SheetLabelNumber ([int]$job.startNumber) $page $i $card
+    $labelNumber=0
+    if($null -ne $card){
+     $labelNumber=if($hasGlobalNumbers){[int]$labelNumbers[$index]}else{Get-LocalCutStackNumber ([int]$job.startNumber) $cards.Count $index}
+    }
+    $number=Get-SheetLabelNumber $labelNumber $card
     $sheet.Range($names[$i]).Value2=$name
     $sheet.Range($colors[$i]).Value2=$color
     $sheet.Range($quantities[$i]).Value2=$qty

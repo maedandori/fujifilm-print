@@ -44,7 +44,10 @@ pub fn pdf_output(c:&Config,j:&Job)->Result<(),String>{
    let offset=chunk*per;
    let part=j.part(offset,per,copy);
    let temp=std::env::temp_dir().join(format!("fujifilm-rust-{}.json",uuid::Uuid::new_v4()));
-   let bytes=serde_json::to_vec(&part).map_err(|e|e.to_string())?;
+   // Only the local export payload receives the trusted full-job numbering.
+   let mut payload=serde_json::to_value(&part).map_err(|e|e.to_string())?;
+   payload["labelNumbers"]=json!(j.label_numbers_for_part(offset,per,copy));
+   let bytes=serde_json::to_vec(&payload).map_err(|e|e.to_string())?;
    fs::write(&temp,bytes).map_err(|e|e.to_string())?;
    // Mỗi lần xuất dùng file riêng để không xóa/ghi đè PDF cũ còn mở bởi Adobe, Sumatra hoặc OneDrive.
    // Không dùng jobId trực tiếp trong tên file nhằm tránh ký tự đường dẫn không an toàn.
