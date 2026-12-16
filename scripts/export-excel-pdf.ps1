@@ -35,7 +35,12 @@ try {
     $color=if($null -ne $card){[string]$card.color}else{''}
     $qty=if($null -ne $card){[string]$card.quantity}else{''}
     $number=''
-    if($null -ne $card) { $number=[string]([int]$job.startNumber+$index); if($card.isFinal){$number+='(完)'} }
+    # Number the physical A4 sheet once, in its first card (E20).
+    # The final material marker remains on its own card, even if unnumbered.
+    if($null -ne $card) {
+     if($i -eq 0){$number=[string]([int]$job.startNumber+$page)}
+     if($card.isFinal){$number+='(完)'}
+    }
     $sheet.Range($names[$i]).Value2=$name
     $sheet.Range($colors[$i]).Value2=$color
     $sheet.Range($quantities[$i]).Value2=$qty
