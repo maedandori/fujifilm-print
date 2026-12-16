@@ -205,6 +205,40 @@ use super::*;
   }
  }
 }
+#[test]fn final_marker_follows_highest_label_across_chunks_and_copies(){
+ let mut job=Job::parse(include_str!("../../sample-job.json")).unwrap();
+ for n in [0,1,8,9,14,50,80]{
+  for copies in [1,2,3]{
+   for start in [1,5]{
+    for chunk_size in [8,24,768]{
+     for has_final in [false,true]{
+      job.cards=vec![Card{name:String::new(),color:String::new(),quantity:"17".into(),is_final:false};n];
+      job.copies=copies;job.start_number=start;
+      if let Some(last)=job.cards.last_mut(){last.is_final=has_final;last.quantity="3".into();}
+      let mut marked=Vec::new();
+      for copy in 0..copies{
+       for offset in (0..n).step_by(chunk_size){
+        let part=job.part(offset,chunk_size,copy);
+        for (card,number) in part.cards.iter().zip(job.label_numbers_for_part(offset,chunk_size,copy)){
+         if card.is_final{marked.push(number);}
+        }
+       }
+      }
+      let expected=if has_final&&n>0{vec![start+n*copies-1]}else{vec![]};
+      assert_eq!(marked,expected);
+      if let Some(last)=job.cards.last(){assert_eq!(last.is_final,has_final);assert_eq!(last.quantity,"3");}
+     }
+    }
+   }
+  }
+ }
+ job.cards=vec![Card{name:String::new(),color:String::new(),quantity:"17".into(),is_final:false};50];
+ job.cards[49].is_final=true;job.cards[49].quantity="3".into();job.copies=1;job.start_number=1;
+ let part=job.part(0,50,0);
+ let numbers=job.label_numbers_for_part(0,50,0);
+ assert_eq!(numbers[47],50);assert!(part.cards[47].is_final);assert_eq!(part.cards[47].quantity,"17");
+ assert_eq!(numbers[49],14);assert!(!part.cards[49].is_final);assert_eq!(part.cards[49].quantity,"3");
+}
 #[test]fn pdf_script_uses_explicit_global_numbers_and_final_marker(){
  let script=include_str!("../../scripts/export-excel-pdf.ps1");
  assert!(script.contains("$job.labelNumbers"));
