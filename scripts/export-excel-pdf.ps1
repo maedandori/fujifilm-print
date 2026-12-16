@@ -6,6 +6,13 @@ param(
 $ErrorActionPreference='Stop'
 $excel=$null; $book=$null; $base=$null
 function Release-Com($obj) { if($null -ne $obj) { try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($obj) } catch {} } }
+function Get-SheetLabelNumber([int]$StartNumber,[int]$Page,[int]$Slot,$Card) {
+ if($null -eq $Card){return ''}
+ $number=''
+ if($Slot -eq 0){$number=[string]($StartNumber+$Page)}
+ if($Card.isFinal){$number+='(完)'}
+ return $number
+}
 try {
  $job=Get-Content -LiteralPath $JobFile -Raw -Encoding UTF8 | ConvertFrom-Json
  if(-not (Test-Path -LiteralPath $Template -PathType Leaf)) {throw "Không tìm thấy XLSX: $Template"}
@@ -34,8 +41,8 @@ try {
     $name=if($null -ne $card){[string]$card.name}else{''}
     $color=if($null -ne $card){[string]$card.color}else{''}
     $qty=if($null -ne $card){[string]$card.quantity}else{''}
-    $number=''
-    if($null -ne $card) { $number=[string]([int]$job.startNumber+$index); if($card.isFinal){$number+='(完)'} }
+    # Number only E20; preserve the final marker on its own card.
+    $number=Get-SheetLabelNumber ([int]$job.startNumber) $page $i $card
     $sheet.Range($names[$i]).Value2=$name
     $sheet.Range($colors[$i]).Value2=$color
     $sheet.Range($quantities[$i]).Value2=$qty
