@@ -51,6 +51,11 @@ jobs:
             echo "::error::PowerShell unavailable on WSL2; PDF numbering test cannot run"
             exit 1
           fi
+      - name: Build native Windows Agent from WSL2 (candidate only)
+        shell: bash
+        env:
+          FUJIFILM_BUILD_VERSION: 0.5.${{ github.run_number }}
+        run: bash scripts/build-agent-from-wsl.sh
   build:
     # A hosted runner is only permitted after explicit manual authorization.
     if: github.event_name == 'workflow_dispatch' && inputs.allow_hosted_release && github.ref == 'refs/heads/main'
