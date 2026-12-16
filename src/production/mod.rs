@@ -75,7 +75,14 @@ impl Job{
  pub fn part(&self,offset:usize,count:usize,copy:usize)->Self{let mut j=self.clone();j.job_id=format!("{}_part_{}_copy_{}",self.job_id,offset/count.max(1)+1,copy+1);j.copies=1;
  // Numbering is supplied separately by the full-job planner, not reset
  // by each PDF chunk. Keep the original startNumber in the local payload.
- j.cards=self.cards.iter().skip(offset).take(count).cloned().collect();j}
+ j.cards=self.cards.iter().skip(offset).take(count).cloned().collect();
+ // Move only the marker to the highest label in the entire print job.
+ let has_final=self.cards.iter().any(|card|card.is_final);
+ let final_number=self.start_number.saturating_add(self.cards.len().saturating_mul(self.copies)).saturating_sub(1);
+ for (card,number) in j.cards.iter_mut().zip(self.label_numbers_for_part(offset,count,copy)){
+  card.is_final=has_final&&number==final_number;
+ }
+ j}
  // Traverse the printed stack by slot, then by physical sheet. Compact
  // numbering excludes empty cells on the final partial sheet of each copy.
  pub fn label_numbers_for_part(&self,offset:usize,count:usize,copy:usize)->Vec<usize>{
@@ -257,3 +264,4 @@ use super::*;
  fs::remove_dir_all(dir).unwrap();
 }
 }
+
