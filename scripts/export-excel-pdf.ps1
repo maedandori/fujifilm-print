@@ -6,11 +6,11 @@ param(
 $ErrorActionPreference='Stop'
 $excel=$null; $book=$null; $base=$null
 function Release-Com($obj) { if($null -ne $obj) { try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($obj) } catch {} } }
-function Get-SheetLabelNumber([int]$LabelNumber,$Card) {
+function Get-SheetLabelNumber([int]$LabelNumber,$Card,[int]$LocalFinalNumber=0) {
  if($null -eq $Card){return ''}
  if($LabelNumber -lt 1){throw 'Invalid label number'}
  $number=[string]$LabelNumber
- if($Card.isFinal){$number+='(完)'}
+ if($LocalFinalNumber -gt 0){if($LabelNumber -eq $LocalFinalNumber){$number+='(完)'}}else{if($Card.isFinal){$number+='(完)'}}
  return $number
 }
 function Get-LocalCutStackNumber([int]$StartNumber,[int]$CardCount,[int]$Index) {
@@ -41,6 +41,11 @@ try {
  $hasGlobalNumbers=$null -ne $job.PSObject.Properties['labelNumbers']
  $labelNumbers=@($job.labelNumbers)
  if($hasGlobalNumbers -and $labelNumbers.Count -ne $cards.Count){throw 'Invalid labelNumbers count'}
+ # Without global numbers this script owns the whole local job.
+ $localFinalNumber=0
+ if(-not $hasGlobalNumbers -and @($cards | Where-Object {$_.isFinal}).Count -gt 0){
+  $localFinalNumber=[int]$job.startNumber+$cards.Count-1
+ }
  $pages=[Math]::Max(1,[int][Math]::Ceiling($cards.Count/8.0))
  for($page=0;$page -lt $pages;$page++){
   $sheet=$null
@@ -57,7 +62,7 @@ try {
     if($null -ne $card){
      $labelNumber=if($hasGlobalNumbers){[int]$labelNumbers[$index]}else{Get-LocalCutStackNumber ([int]$job.startNumber) $cards.Count $index}
     }
-    $number=Get-SheetLabelNumber $labelNumber $card
+    $number=Get-SheetLabelNumber $labelNumber $card $localFinalNumber
     $sheet.Range($names[$i]).Value2=$name
     $sheet.Range($colors[$i]).Value2=$color
     $sheet.Range($quantities[$i]).Value2=$qty
