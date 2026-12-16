@@ -75,7 +75,14 @@ impl Job{
  pub fn part(&self,offset:usize,count:usize,copy:usize)->Self{let mut j=self.clone();j.job_id=format!("{}_part_{}_copy_{}",self.job_id,offset/count.max(1)+1,copy+1);j.copies=1;
  // Numbering is supplied separately by the full-job planner, not reset
  // by each PDF chunk. Keep the original startNumber in the local payload.
- j.cards=self.cards.iter().skip(offset).take(count).cloned().collect();j}
+ j.cards=self.cards.iter().skip(offset).take(count).cloned().collect();
+ // Move only the marker to the highest label in the entire print job.
+ let has_final=self.cards.iter().any(|card|card.is_final);
+ let final_number=self.start_number.saturating_add(self.cards.len().saturating_mul(self.copies)).saturating_sub(1);
+ for (card,number) in j.cards.iter_mut().zip(self.label_numbers_for_part(offset,count,copy)){
+  card.is_final=has_final&&number==final_number;
+ }
+ j}
  // Traverse the printed stack by slot, then by physical sheet. Compact
  // numbering excludes empty cells on the final partial sheet of each copy.
  pub fn label_numbers_for_part(&self,offset:usize,count:usize,copy:usize)->Vec<usize>{
@@ -198,6 +205,40 @@ use super::*;
   }
  }
 }
+#[test]fn final_marker_follows_highest_label_across_chunks_and_copies(){
+ let mut job=Job::parse(include_str!("../../sample-job.json")).unwrap();
+ for n in [0,1,8,9,14,50,80]{
+  for copies in [1,2,3]{
+   for start in [1,5]{
+    for chunk_size in [8,24,768]{
+     for has_final in [false,true]{
+      job.cards=vec![Card{name:String::new(),color:String::new(),quantity:"17".into(),is_final:false};n];
+      job.copies=copies;job.start_number=start;
+      if let Some(last)=job.cards.last_mut(){last.is_final=has_final;last.quantity="3".into();}
+      let mut marked=Vec::new();
+      for copy in 0..copies{
+       for offset in (0..n).step_by(chunk_size){
+        let part=job.part(offset,chunk_size,copy);
+        for (card,number) in part.cards.iter().zip(job.label_numbers_for_part(offset,chunk_size,copy)){
+         if card.is_final{marked.push(number);}
+        }
+       }
+      }
+      let expected=if has_final&&n>0{vec![start+n*copies-1]}else{vec![]};
+      assert_eq!(marked,expected);
+      if let Some(last)=job.cards.last(){assert_eq!(last.is_final,has_final);assert_eq!(last.quantity,"3");}
+     }
+    }
+   }
+  }
+ }
+ job.cards=vec![Card{name:String::new(),color:String::new(),quantity:"17".into(),is_final:false};50];
+ job.cards[49].is_final=true;job.cards[49].quantity="3".into();job.copies=1;job.start_number=1;
+ let part=job.part(0,50,0);
+ let numbers=job.label_numbers_for_part(0,50,0);
+ assert_eq!(numbers[47],50);assert!(part.cards[47].is_final);assert_eq!(part.cards[47].quantity,"17");
+ assert_eq!(numbers[49],14);assert!(!part.cards[49].is_final);assert_eq!(part.cards[49].quantity,"3");
+}
 #[test]fn pdf_script_uses_explicit_global_numbers_and_final_marker(){
  let script=include_str!("../../scripts/export-excel-pdf.ps1");
  assert!(script.contains("$job.labelNumbers"));
@@ -257,3 +298,4 @@ use super::*;
  fs::remove_dir_all(dir).unwrap();
 }
 }
+
