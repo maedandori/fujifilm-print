@@ -2,6 +2,7 @@ pub mod status;
 pub mod socket;
 pub mod engine;
 pub mod housekeeping;
+pub mod native_pdf_layout;
 use serde::{Deserialize,Serialize};
 use std::{collections::BTreeMap,fs,path::{Path,PathBuf}};
 
