@@ -15,12 +15,53 @@ fn hide_child_window(cmd:&mut Command){
 fn hide_child_window(_cmd:&mut Command){}
 
 pub fn pdf_output(c:&Config,j:&Job)->Result<(),String>{
- j.check()?;let template=c.path(&c.template_path);
- if !template.is_file()||template.extension().and_then(|x|x.to_str()).map_or(true,|x|!x.eq_ignore_ascii_case("xlsx")){return Err(format!("Không tìm thấy file XLSX: {}",template.display()))}
+ j.check()?;c.check()?;
+ let per=c.max_pdf_pages*8;
+ // Validate all Native mapping/fields/fonts before any physical submission.
+ let native=if c.pdf_engine=="native"{
+  let engine=super::native_pdf::NativePdf::load(c)?;
+  engine.preflight(j,per)?;
+  Some(engine)
+ }else{None};
+ let excel=if native.is_none(){
+  let template=c.path(&c.template_path);
+  if !template.is_file()||template.extension().and_then(|x|x.to_str()).map_or(true,|x|!x.eq_ignore_ascii_case("xlsx")){return Err(format!("Không tìm thấy file XLSX: {}",template.display()))}
+  Some((template,prepare_excel_script()?))
+ }else{None};
  let folder=super::housekeeping::pdf_dir(c)?;
  fs::create_dir_all(&folder).map_err(|e|e.to_string())?;
  let mode=if c.print_mode=="printer"{"pdfprint"}else{&c.print_mode};
  let printer=if mode=="pdfprint"{Some(resolve_sumatra(c)?)}else{None};
+ let chunks=if j.cards.is_empty(){1}else{j.cards.len().div_ceil(per)};
+ for copy in 0..j.copies{
+  for chunk in 0..chunks{
+   let offset=chunk*per;
+   let part=j.part(offset,per,copy);
+   let numbers=j.label_numbers_for_part(offset,per,copy);
+   let pdf=folder.join(format!("print-{}.pdf",uuid::Uuid::new_v4()));
+   // Never automatically fall back to Excel or retry a submission. The
+   // existing shared SumatraPDF/result handling owns the physical print.
+   if let Some(engine)=&native{engine.export(&part,&numbers,&pdf)?;}
+   else if let Some((template,script))=&excel{excel_export(template,script,&part,&numbers,&pdf)?;}
+   else{return Err("Invalid PDF engine".into())}
+   let mut file=fs::File::open(&pdf).map_err(|e|format!("PDF chưa tạo: {e}"))?;let mut sig=[0u8;5];file.read_exact(&mut sig).map_err(|e|e.to_string())?;
+   if &sig!=b"%PDF-"{return Err("PDF sai định dạng; không in".into())}
+   if let Some(ref exe)=printer{
+    let mut cmd=Command::new(exe);
+    if c.printer_name.trim().is_empty(){cmd.arg("-print-to-default");}else{cmd.args(["-print-to",&c.printer_name]);}
+    cmd.args(["-print-settings","noscale,simplex","-silent"]).arg(&pdf)
+       .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    hide_child_window(&mut cmd);
+    let status=cmd.spawn().map_err(|e|format!("Không mở được SumatraPDF: {e}"))?
+     .wait().map_err(|e|format!("SumatraPDF lỗi: {e}"))?;
+    if !status.success(){return Err(format!("SumatraPDF trả mã {:?}; không thử lại để tránh in trùng",status.code()))}
+   }
+   log(&format!("Đã xuất PDF part {}/{} copy {}/{}: {}",chunk+1,chunks,copy+1,j.copies,pdf.display()));
+  }
+ }
+ Ok(())
+}
+fn prepare_excel_script()->Result<PathBuf,String>{
  // Windows PowerShell 5.1 doc UTF-8 không BOM dưới dạng ANSI: lỗi ký tự Tiếng Việt khiến parser ngắt chuỗi.
  // Luôn tạo bản script chuẩn UTF-8 BOM từ mã nguồn đã nhúng, không dùng bản cũ từng được tạo lỗi.
  let script=Config::base_dir().join("scripts").join("export-excel-pdf.ps1");
@@ -37,47 +78,26 @@ pub fn pdf_output(c:&Config,j:&Job)->Result<(),String>{
   fs::rename(&tmp,&script).map_err(|e|format!("Không thay được script Excel: {e}"))?;
   log("Đã làm mới script Excel chuẩn UTF-8 BOM, thay thế file script cũ");
  }
- let per=c.max_pdf_pages*8;
- let chunks=if j.cards.is_empty(){1}else{j.cards.len().div_ceil(per)};
- for copy in 0..j.copies{
-  for chunk in 0..chunks{
-   let offset=chunk*per;
-   let part=j.part(offset,per,copy);
+ Ok(script)
+}
+fn excel_export(template:&Path,script:&Path,part:&Job,numbers:&[usize],pdf:&Path)->Result<(),String>{
    let temp=std::env::temp_dir().join(format!("fujifilm-rust-{}.json",uuid::Uuid::new_v4()));
    // Only the local export payload receives the trusted full-job numbering.
-   let mut payload=serde_json::to_value(&part).map_err(|e|e.to_string())?;
-   payload["labelNumbers"]=json!(j.label_numbers_for_part(offset,per,copy));
+   let mut payload=serde_json::to_value(part).map_err(|e|e.to_string())?;
+   payload["labelNumbers"]=json!(numbers);
    let bytes=serde_json::to_vec(&payload).map_err(|e|e.to_string())?;
    fs::write(&temp,bytes).map_err(|e|e.to_string())?;
-   // Mỗi lần xuất dùng file riêng để không xóa/ghi đè PDF cũ còn mở bởi Adobe, Sumatra hoặc OneDrive.
-   // Không dùng jobId trực tiếp trong tên file nhằm tránh ký tự đường dẫn không an toàn.
-   let pdf=folder.join(format!("print-{}.pdf",uuid::Uuid::new_v4()));
    // CREATE_NO_WINDOW giữ PowerShell hoàn toàn ẩn khi Agent chạy bằng EXE GUI.
    // -WindowStyle Hidden chỉ là lớp bảo vệ bổ sung cho Windows PowerShell 5.1.
    let mut ps=Command::new("powershell.exe");
    ps.args(["-NoProfile","-NonInteractive","-WindowStyle","Hidden","-ExecutionPolicy","Bypass","-File"])
-    .arg(&script).arg("-JobFile").arg(&temp).arg("-Template").arg(&template).arg("-Output").arg(&pdf)
+    .arg(script).arg("-JobFile").arg(&temp).arg("-Template").arg(template).arg("-Output").arg(pdf)
     .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
    hide_child_window(&mut ps);
    let result=ps.output();
    let _=fs::remove_file(&temp);
    let result=result.map_err(|e|format!("Không khởi động Excel PowerShell: {e}"))?;
    if !result.status.success(){return Err(format!("Xuất PDF thất bại: {}",String::from_utf8_lossy(&result.stderr)))}
-   let mut file=fs::File::open(&pdf).map_err(|e|format!("PDF chưa tạo: {e}"))?;let mut sig=[0u8;5];file.read_exact(&mut sig).map_err(|e|e.to_string())?;
-   if &sig!=b"%PDF-"{return Err("PDF sai định dạng; không in".into())}
-   if let Some(ref exe)=printer{
-    let mut cmd=Command::new(exe);
-    if c.printer_name.trim().is_empty(){cmd.arg("-print-to-default");}else{cmd.args(["-print-to",&c.printer_name]);}
-    cmd.args(["-print-settings","noscale,simplex","-silent"]).arg(&pdf)
-       .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    hide_child_window(&mut cmd);
-    let status=cmd.spawn().map_err(|e|format!("Không mở được SumatraPDF: {e}"))?
-     .wait().map_err(|e|format!("SumatraPDF lỗi: {e}"))?;
-    if !status.success(){return Err(format!("SumatraPDF trả mã {:?}; không thử lại để tránh in trùng",status.code()))}
-   }
-   log(&format!("Đã xuất PDF part {}/{} copy {}/{}: {}",chunk+1,chunks,copy+1,j.copies,pdf.display()));
-  }
- }
  Ok(())
 }
 fn resolve_sumatra(c:&Config)->Result<PathBuf,String>{

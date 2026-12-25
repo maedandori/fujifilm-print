@@ -1,0 +1,384 @@
+// Native vector PDF renderer. No Office, shell or network dependency.
+// This module handles generation only; submission remains in engine.rs.
+use super::{Config,Job,native_pdf_layout::{Mapping,FontSpec,Field,Align,Vertical,page_fields}};
+use lopdf::{dictionary,Dictionary,Document,LoadOptions,Object,ObjectId,Stream};
+use sha2::{Digest,Sha256};
+use std::{collections::BTreeMap,fs,io::{Read,Write},path::{Path,PathBuf}};
+use std::fmt::Write as _;
+use ttf_parser::{Face,Permissions,GlyphId};
+use subsetter::{subset,GlyphRemapper};
+
+const MAX_TEMPLATE:usize=16*1024*1024;
+const MAX_FONT:usize=40*1024*1024;
+const MAX_DECODED:usize=32*1024*1024;
+const REGULAR:&str="FPR";
+const BOLD:&str="FPB";
+fn err(e:impl std::fmt::Display)->String{format!("Native PDF: {e}")}
+fn read_bounded(path:&Path,max:usize)->Result<Vec<u8>,String>{
+    let mut file=fs::File::open(path).map_err(err)?;
+    if !file.metadata().map_err(err)?.is_file(){return Err(err("通常のファイルが必要です"))}
+    let mut data=Vec::new();
+    (&mut file).take(max as u64+1).read_to_end(&mut data).map_err(err)?;
+    if data.len()>max{return Err(err("ファイルサイズが上限を超えています"))}
+    Ok(data)
+}
+fn inherited(doc:&Document,mut page:ObjectId,key:&[u8])->Result<Option<Object>,String>{
+    for _ in 0..32{
+        let d=doc.get_dictionary(page).map_err(err)?;
+        if let Ok(o)=d.get(key){return Ok(Some(doc.dereference(o).map_err(err)?.1.clone()))}
+        if let Ok(parent)=d.get(b"Parent"){page=parent.as_reference().map_err(err)?;}
+        else{return Ok(None)}
+    }
+    Err(err("無効なページ階層"))
+}
+fn box_values(o:&Object)->Result<[f64;4],String>{
+    let a=o.as_array().map_err(err)?;
+    if a.len()!=4{return Err(err("無効なページサイズ"))}
+    let v=[a[0].as_float_f64().map_err(err)?,a[1].as_float_f64().map_err(err)?,
+        a[2].as_float_f64().map_err(err)?,a[3].as_float_f64().map_err(err)?];
+    if v.iter().any(|x|!x.is_finite()){return Err(err("無効なページサイズ"))}Ok(v)
+}
+fn font_path(base:&Path,spec:&FontSpec)->PathBuf{
+    let p=Path::new(&spec.path);if p.is_absolute(){p.to_owned()}else{base.join(p)}
+}
+struct Font {data:Vec<u8>,index:u32}
+impl Font{
+    fn load(base:&Path,spec:&FontSpec)->Result<Self,String>{
+        let font=Self{data:read_bounded(&font_path(base,spec),MAX_FONT)?,index:spec.index};
+        let f=font.face()?;
+        if f.tables().glyf.is_none()||f.is_variable() {
+            return Err(err("静的 TrueType（TTF/TTC）フォントを指定してください"))
+        }
+        if !matches!(f.permissions(),Some(Permissions::Installable|Permissions::PreviewAndPrint|Permissions::Editable))
+            ||!f.is_outline_embedding_allowed()||!f.is_subsetting_allowed(){
+            return Err(err("このフォントは PDF へのアウトライン埋め込み・サブセット化が許可されていません"))
+        }
+        Ok(font)
+    }
+    fn face(&self)->Result<Face<'_>,String>{Face::parse(&self.data,self.index).map_err(|_|err("フォントを読み込めません"))}
+}
+
+// Only a static one-page blank template is accepted. Use the original
+// page operators/resources inside a Form XObject: vector paths and embedded
+// template text remain vector, and the overlay has independent graphics state.
+pub struct NativePdf{
+    template:Document,
+    background:Vec<u8>,
+    resources:Dictionary,
+    group:Option<Object>,
+    width:f64,height:f64,
+    mapping:Mapping,
+    regular:Font,
+    bold:Option<Font>,
+}
+impl NativePdf{
+    pub fn load(c:&Config)->Result<Self,String>{
+        Self::load_paths(&c.path(&c.pdf_template_path),&c.path(&c.pdf_mapping_path))
+    }
+    pub fn load_paths(pdf:&Path,mapping:&Path)->Result<Self,String>{
+        let bytes=read_bounded(pdf,MAX_TEMPLATE)?;
+        let map:Mapping=serde_json::from_slice(&read_bounded(mapping,256*1024)?).map_err(err)?;
+        if format!("{:x}",Sha256::digest(&bytes))!=map.template_sha256.to_ascii_lowercase(){
+            return Err(err("PDF 原紙とマッピングの SHA-256 が一致しません"))
+        }
+        let doc=Document::load_mem_with_options(&bytes,LoadOptions{max_decompressed_size:Some(MAX_DECODED),..Default::default()}).map_err(err)?;
+        if doc.is_encrypted(){return Err(err("暗号化された原紙は使用できません"))}
+        let cat=doc.catalog().map_err(err)?;
+        for key in [b"AcroForm".as_slice(),b"OpenAction",b"AA",b"Names"]{
+            if cat.has(key){return Err(err("操作・フォーム付き PDF は使用できません。静的原紙を保存してください"))}
+        }
+        let pages=doc.get_pages();
+        if pages.len()!=1{return Err(err("原紙は A4 の 1 ページで保存してください"))}
+        let page=*pages.values().next().unwrap();
+        let page_dict=doc.get_dictionary(page).map_err(err)?;
+        if page_dict.has(b"Annots")||page_dict.has(b"AA")||page_dict.has(b"UserUnit"){
+            return Err(err("注釈・特殊ページ設定のない PDF 原紙が必要です"))
+        }
+        if let Some(r)=inherited(&doc,page,b"Rotate")?{
+            if r.as_i64().map_err(err)?.rem_euclid(360)!=0{return Err(err("回転済み PDF は向きを直して保存してください"))}
+        }
+        let media=box_values(&inherited(&doc,page,b"MediaBox")?.ok_or_else(||err("MediaBox なし"))?)?;
+        let [x,y,w,h]=media;
+        if x.abs()>0.01||y.abs()>0.01||!((w-595.276).abs()<2.0&&(h-841.89).abs()<2.0||(h-595.276).abs()<2.0&&(w-841.89).abs()<2.0){
+            return Err(err("原紙は原点 (0,0) の A4（縦または横）にしてください"))
+        }
+        if let Some(crop)=inherited(&doc,page,b"CropBox")?{
+            if box_values(&crop)?.iter().zip(media).any(|(a,b)|(a-b).abs()>0.01){return Err(err("CropBox と MediaBox が異なります"))}
+        }
+        map.validate(w,h)?;
+        let resources=inherited(&doc,page,b"Resources")?.map(|o|o.as_dict().cloned().map_err(err)).transpose()?.unwrap_or_default();
+        let group=page_dict.get(b"Group").ok().cloned();
+        let background=doc.get_page_content_with_limit(page,MAX_DECODED).map_err(err)?;
+        let base=mapping.parent().unwrap_or_else(||Path::new("."));
+        let regular=Font::load(base,&map.regular)?;
+        let bold=map.bold.as_ref().map(|f|Font::load(base,f)).transpose()?;
+        Ok(Self{template:doc,background,resources,group,width:w,height:h,mapping:map,regular,bold})
+    }
+    fn face(&self,bold:bool)->Result<Face<'_>,String>{
+        if bold{self.bold.as_ref().ok_or_else(||err("太字フォントがありません"))?.face()}else{self.regular.face()}
+    }
+    // All actual content is checked before the first submission, bounded to
+    // one chunk at a time (no all-copies PDF allocation).
+    pub fn preflight(&self,j:&Job,per:usize)->Result<(),String>{
+        j.check()?;
+        if per==0{return Err(err("invalid chunk size"))}
+        let chunks=j.cards.len().div_ceil(per).max(1);
+        for copy in 0..j.copies{
+            for chunk in 0..chunks{
+                let part=j.part(chunk*per,per,copy);
+                let nums=j.label_numbers_for_part(chunk*per,per,copy);
+                let pages=page_fields(&part,&nums,&self.mapping)?;
+                for page in pages{
+                    for (key,text) in page{
+                        if text.is_empty(){continue}
+                        let field=self.mapping.fields.get(&key).ok_or_else(||err("missing field"))?;
+                        layout(&self.face(field.bold)?,field,&text).map_err(|e|format!("{key}: {e}"))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn export(&self,part:&Job,numbers:&[usize],output:&Path)->Result<(),String>{
+        let pages=page_fields(part,numbers,&self.mapping)?;
+        if pages.len()>100{return Err(err("最大ページ数を超えています"))}
+        let mut chars=[BTreeMap::new(),BTreeMap::new()];
+        for page in &pages{
+            for (key,text) in page{
+                if text.is_empty(){continue}
+                let f=self.mapping.fields.get(key).ok_or_else(||err("missing field"))?;
+                let face=self.face(f.bold)?;
+                layout(&face,f,text).map_err(|e|format!("{key}: {e}"))?;
+                let set=&mut chars[usize::from(f.bold)];
+                for c in text.chars(){
+                    if !set.contains_key(&c){
+                        let cid=u16::try_from(set.len()+1).map_err(|_|err("文字種類が多すぎます"))?;
+                        set.insert(c,cid);
+                    }
+                }
+            }
+        }
+        let mut doc=self.template.clone();
+        // New catalog and page tree retain only background resources and
+        // generated content. Do not keep original document actions/metadata.
+        let mut form=dictionary!{"Type"=>"XObject","Subtype"=>"Form","FormType"=>1,
+            "BBox"=>vec![0.into(),0.into(),Object::Real(self.width),Object::Real(self.height)],
+            "Resources"=>self.resources.clone()};
+        if let Some(g)=&self.group{form.set("Group",g.clone());}
+        let form_id=stream(&mut doc,form,self.background.clone())?;
+        let mut fonts=Dictionary::new();
+        if !chars[0].is_empty(){fonts.set(REGULAR,embed(&mut doc,&self.regular,&chars[0],"FPNativeRegular")?);}
+        if !chars[1].is_empty(){fonts.set(BOLD,embed(&mut doc,self.bold.as_ref().ok_or_else(||err("太字フォントがありません"))?,&chars[1],"FPNativeBold")?);}
+        let shared=doc.add_object(dictionary!{"XObject"=>dictionary!{"BG"=>form_id},"Font"=>fonts}).map_err(err)?;
+        let root_pages=doc.new_object_id().map_err(err)?;
+        let mut kids=Vec::new();
+        for page in pages{
+            let mut ops=String::from("q /BG Do Q\n");
+            for (key,text) in page{
+                if text.is_empty(){continue}
+                let field=&self.mapping.fields[&key];
+                let face=self.face(field.bold)?;
+                let l=layout(&face,field,&text).map_err(|e|format!("{key}: {e}"))?;
+                let font=if field.bold{BOLD}else{REGULAR};
+                let matrix=match field.rotation{0=>[1.,0.,0.,1.,field.x+l.x,field.y+l.y],
+                    90=>[0.,1.,-1.,0.,field.x+field.width-l.y,field.y+l.x],
+                    180=>[-1.,0.,0.,-1.,field.x+field.width-l.x,field.y+field.height-l.y],
+                    270=>[0.,-1.,1.,0.,field.x+l.y,field.y+field.height-l.x],_=>unreachable!()};
+                write!(&mut ops,"q 0 g BT /{font} {:.5} Tf {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} Tm <",
+                    l.size,matrix[0],matrix[1],matrix[2],matrix[3],matrix[4],matrix[5]).unwrap();
+                for c in text.chars(){write!(&mut ops,"{:04X}",chars[usize::from(field.bold)][&c]).unwrap();}
+                ops.push_str("> Tj ET Q\n");
+            }
+            let contents=stream(&mut doc,Dictionary::new(),ops.into_bytes())?;
+            let id=doc.add_object(dictionary!{"Type"=>"Page","Parent"=>root_pages,
+                "MediaBox"=>vec![0.into(),0.into(),Object::Real(self.width),Object::Real(self.height)],
+                "Resources"=>shared,"Contents"=>contents}).map_err(err)?;
+            kids.push(Object::Reference(id));
+        }
+        doc.objects.insert(root_pages,Object::Dictionary(dictionary!{"Type"=>"Pages","Count"=>kids.len() as i64,"Kids"=>kids}));
+        let catalog=doc.add_object(dictionary!{"Type"=>"Catalog","Pages"=>root_pages}).map_err(err)?;
+        doc.trailer=dictionary!{"Root"=>catalog};
+        doc.prune_objects();
+        // Never overwrite an existing PDF. Cleanup only a partial file we
+        // created if serialization failed; engine validates header before print.
+        let mut file=fs::OpenOptions::new().write(true).create_new(true).open(output).map_err(err)?;
+        let result=doc.save_to(&mut file).map_err(err).and_then(|_|file.flush().map_err(err));
+        drop(file);
+        if result.is_err(){let _=fs::remove_file(output);}
+        result
+    }
+}
+fn stream(doc:&mut Document,dict:Dictionary,bytes:Vec<u8>)->Result<ObjectId,String>{
+    let mut s=Stream::new(dict,bytes);
+    s.compress().map_err(err)?;
+    doc.add_object(s).map_err(err)
+}
+fn glyph(face:&Face<'_>,c:char)->Result<GlyphId,String>{
+    // No replacement glyph: do not generate incorrect production labels.
+    if c.is_control(){return Err(err("制御文字・改行は未対応です"))}
+    face.glyph_index(c).filter(|g|g.0!=0)
+        .ok_or_else(||err(format!("フォントに U+{:04X} がありません",c as u32)))
+}
+fn scaled(face:&Face<'_>,n:f64)->f64{n*1000./f64::from(face.units_per_em())}
+fn width(face:&Face<'_>,id:GlyphId)->Result<i64,String>{
+    let advance=face.glyph_hor_advance(id).ok_or_else(||err("フォント幅情報がありません"))?;
+    Ok(scaled(face,f64::from(advance)).round() as i64)
+}
+struct Layout{size:f64,x:f64,y:f64}
+fn layout(face:&Face<'_>,field:&Field,text:&str)->Result<Layout,String>{
+    let mut cursor=0.;let mut lo=0f64;let mut hi=0f64;
+    let mut top=scaled(face,f64::from(face.ascender())).max(0.);
+    let mut bottom=scaled(face,f64::from(face.descender())).min(0.);
+    for c in text.chars(){
+        let id=glyph(face,c)?;
+        if let Some(b)=face.glyph_bounding_box(id){
+            lo=lo.min(cursor+scaled(face,f64::from(b.x_min)));
+            hi=hi.max(cursor+scaled(face,f64::from(b.x_max)));
+            top=top.max(scaled(face,f64::from(b.y_max)));
+            bottom=bottom.min(scaled(face,f64::from(b.y_min)));
+        }
+        cursor+=width(face,id)? as f64;
+    }
+    hi=hi.max(cursor);
+    let (w,h)=if field.rotation%180==0{(field.width,field.height)}else{(field.height,field.width)};
+    let text_w=(hi-lo)/1000.;
+    let text_h=(top-bottom)/1000.;
+    if text_h<=0. {return Err(err("フォントの高さが無効です"))}
+    let size=field.size.min(if text_w>0.{w/text_w}else{field.size}).min(h/text_h);
+    // Round down to 0.001pt to avoid width overflow when writing operators.
+    let size=(size*1000.).floor()/1000.;
+    if size+0.0001<field.min_size{return Err(err("文字が収まりません。マッピングを調整してください"))}
+    let horizontal=match field.align{Align::Left=>0.,Align::Center=>(w-text_w*size)/2.,Align::Right=>w-text_w*size};
+    let vertical=match field.vertical{Vertical::Bottom=>0.,Vertical::Center=>(h-text_h*size)/2.,Vertical::Top=>h-text_h*size};
+    Ok(Layout{size,x:horizontal-lo*size/1000.,y:vertical-bottom*size/1000.})
+}
+fn embed(doc:&mut Document,font:&Font,chars:&BTreeMap<char,u16>,label:&str)->Result<ObjectId,String>{
+    let face=font.face()?;
+    let mut remap=GlyphRemapper::new();
+    let mut glyphs=Vec::new();
+    for (&c,&cid) in chars{let id=glyph(&face,c)?;glyphs.push((c,cid,remap.remap(id.0),width(&face,id)?));}
+    let subset=subset(&font.data,font.index,&remap).map_err(|e|err(format!("フォントのサブセット化に失敗: {e:?}")))?;
+    let font_name=format!("FPNATV+{label}");
+    let file=stream(doc,dictionary!{"Length1"=>subset.len() as i64},subset)?;
+    let bbox=face.global_bounding_box();
+    let descriptor=doc.add_object(dictionary!{"Type"=>"FontDescriptor","FontName"=>Object::Name(font_name.as_bytes().to_vec()),
+        "Flags"=>4,"FontBBox"=>vec![Object::Real(scaled(&face,f64::from(bbox.x_min))),Object::Real(scaled(&face,f64::from(bbox.y_min))),
+            Object::Real(scaled(&face,f64::from(bbox.x_max))),Object::Real(scaled(&face,f64::from(bbox.y_max)))],
+        "ItalicAngle"=>Object::Real(f64::from(face.italic_angle())),
+        "Ascent"=>Object::Real(scaled(&face,f64::from(face.ascender()))),"Descent"=>Object::Real(scaled(&face,f64::from(face.descender()))),
+        "CapHeight"=>Object::Real(scaled(&face,f64::from(face.capital_height().unwrap_or(face.ascender())))),
+        "StemV"=>80,"FontFile2"=>file}).map_err(err)?;
+    glyphs.sort_by_key(|x|x.1);
+    let mut gidmap=vec![0u8;(glyphs.len()+1)*2];
+    let mut widths=Vec::new();
+    let mut unicode=String::from("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /FPNativeUnicode def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n");
+    for chunk in glyphs.chunks(100){
+        writeln!(&mut unicode,"{} beginbfchar",chunk.len()).unwrap();
+        for &(c,cid,gid,w) in chunk{
+            let i=usize::from(cid)*2;
+            gidmap[i..i+2].copy_from_slice(&gid.to_be_bytes());
+            widths.push(Object::Integer(w));
+            write!(&mut unicode,"<{cid:04X}> <").unwrap();
+            let mut buf=[0u16;2];
+            for u in c.encode_utf16(&mut buf){write!(&mut unicode,"{u:04X}").unwrap()}
+            unicode.push_str(">\n");
+        }
+        unicode.push_str("endbfchar\n");
+    }
+    unicode.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend end\n");
+    let ids=stream(doc,Dictionary::new(),gidmap)?;
+    let to_unicode=stream(doc,Dictionary::new(),unicode.into_bytes())?;
+    let name=Object::Name(font_name.as_bytes().to_vec());
+    let cid_font=doc.add_object(dictionary!{"Type"=>"Font","Subtype"=>"CIDFontType2","BaseFont"=>name.clone(),
+        "CIDSystemInfo"=>dictionary!{"Registry"=>Object::string_literal("Adobe"),"Ordering"=>Object::string_literal("Identity"),"Supplement"=>0},
+        "FontDescriptor"=>descriptor,"CIDToGIDMap"=>ids,"DW"=>1000,"W"=>vec![Object::Integer(1),Object::Array(widths)]}).map_err(err)?;
+    doc.add_object(dictionary!{"Type"=>"Font","Subtype"=>"Type0","BaseFont"=>name,"Encoding"=>"Identity-H",
+        "DescendantFonts"=>vec![Object::Reference(cid_font)],"ToUnicode"=>to_unicode}).map_err(err)
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use super::super::native_pdf_layout::{NAMES,COLORS,QUANTITIES,NUMBERS};
+    use serde_json::json;
+    struct Temp(PathBuf);
+    impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+    fn fixture()->(Temp,PathBuf,PathBuf){
+        let dir=Temp(std::env::temp_dir().join(format!("fp-native-pdf-{}",uuid::Uuid::new_v4())));
+        fs::create_dir(&dir.0).unwrap();
+        let pdf=dir.0.join("blank.pdf");let map=dir.0.join("map.json");
+        let mut d=Document::with_version("1.7");
+        let pgs=d.new_object_id().unwrap();
+        let vector=d.add_object(Stream::new(Dictionary::new(),b"0 G 15 15 565 810 re S\n".to_vec())).unwrap();
+        let page=d.add_object(dictionary!{"Type"=>"Page","Parent"=>pgs,"Contents"=>vector}).unwrap();
+        d.objects.insert(pgs,Object::Dictionary(dictionary!{"Type"=>"Pages","Kids"=>vec![Object::Reference(page)],"Count"=>1,
+            "Resources"=>Dictionary::new(),"MediaBox"=>vec![0.into(),0.into(),595.into(),842.into()]}));
+        let root=d.add_object(dictionary!{"Type"=>"Catalog","Pages"=>pgs}).unwrap();
+        d.trailer.set("Root",root);d.save(&pdf).unwrap();
+        fs::write(dir.0.join("fixture.ttf"),include_bytes!("../../tests/fixtures/native-pdf-test.ttf")).unwrap();
+        let mut fields=serde_json::Map::new();
+        for slot in 0..8{
+            for (row,key) in [NAMES[slot],COLORS[slot],QUANTITIES[slot],NUMBERS[slot]].iter().enumerate(){
+                fields.insert(key.to_string(),json!({"x":20.+140.*(slot%4) as f64,"y":430.-400.*(slot/4) as f64+40.*row as f64,
+                    "width":130,"height":28,"size":12,"min_size":4,"rotation":if slot==0&&row==3{90}else{0}}));
+            }
+        }
+        let digest=format!("{:x}",Sha256::digest(fs::read(&pdf).unwrap()));
+        fs::write(&map,serde_json::to_vec(&json!({"version":1,"template_sha256":digest,"regular":{"path":"fixture.ttf"},"fields":fields})).unwrap()).unwrap();
+        (dir,pdf,map)
+    }
+    #[test] fn native_vector_a4_pages_unicode_and_unique_output(){
+        let (dir,pdf,map)=fixture();
+        let native=NativePdf::load_paths(&pdf,&map).unwrap();
+        let mut job=Job::parse(include_str!("../../sample-job.json")).unwrap();
+        job.cards[0].name="日本語・ひらがな・カタカナ".into();
+        for count in [1,80,400]{
+            job.cards=vec![job.cards[0].clone();count];
+            job.cards.last_mut().unwrap().is_final=true;
+            let out=dir.0.join(format!("test-{count}.pdf"));
+            let t=std::time::Instant::now();
+            native.preflight(&job,800).unwrap();
+            native.export(&job.part(0,800,0),&job.label_numbers_for_part(0,800,0),&out).unwrap();
+            let elapsed=t.elapsed();let bytes=fs::metadata(&out).unwrap().len();
+            let doc=Document::load(&out).unwrap();
+            assert_eq!(doc.get_pages().len(),count.div_ceil(8));
+            let page=*doc.get_pages().values().next().unwrap();
+            let box_=doc.get_dictionary(page).unwrap().get(b"MediaBox").unwrap();
+            assert_eq!(box_values(box_).unwrap(),[0.,0.,595.,842.]);
+            // The same background Form object is shared, not rasterized.
+            let forms:Vec<_>=doc.objects.values().filter_map(|o|o.as_stream().ok()).filter(|s|s.dict.get(b"Subtype").and_then(Object::as_name).ok()==Some(b"Form")).collect();
+            assert_eq!(forms.len(),1);assert!(String::from_utf8_lossy(&forms[0].get_plain_content().unwrap()).contains("565 810 re S"));
+            let text=doc.extract_text(&[1]).unwrap();
+            assert!(text.contains("日本語"),"{text:?}");
+            let last=doc.extract_text(&[count.div_ceil(8) as u32]).unwrap();
+            assert!(last.contains("(完)"),"{last:?}");
+            assert!(native.export(&job.part(0,800,0),&job.label_numbers_for_part(0,800,0),&out).is_err());
+            println!("NATIVE_PDF_SYNTHETIC pages={} ms={} bytes={bytes}",count.div_ceil(8),elapsed.as_millis());
+        }
+    }
+    #[test] fn native_preflight_rejects_unknown_missing_glyph_and_wrong_sha(){
+        let (_dir,pdf,map)=fixture();
+        let e=NativePdf::load_paths(&pdf,&map).unwrap();
+        let mut j=Job::parse(include_str!("../../sample-job.json")).unwrap();
+        j.cells.insert("A1".into(),Some("test".into()));assert!(e.preflight(&j,8).is_err());
+        j.cells.clear();j.cards[0].name="☃".into();assert!(e.preflight(&j,8).is_err());
+        fs::write(&pdf,b"not pdf").unwrap();assert!(NativePdf::load_paths(&pdf,&map).is_err());
+    }
+    #[test] fn actual_native_agent_entry_saves_chunks_without_excel_or_printer(){
+        let (dir,pdf,map)=fixture();
+        let output=dir.0.join("output");let mut c=Config::default();
+        c.pdf_engine="native".into();c.pdf_template_path=pdf.to_string_lossy().into_owned();c.pdf_mapping_path=map.to_string_lossy().into_owned();
+        c.template_path="missing-excel-template.xlsx".into();c.pdf_printer_exe="no-real-printer.exe".into();
+        c.print_mode="pdf".into();c.pdf_output_path=output.to_string_lossy().into_owned();c.max_pdf_pages=1;
+        let mut j=Job::parse(include_str!("../../sample-job.json")).unwrap();j.cards=vec![j.cards[0].clone();9];j.copies=2;j.cards[8].is_final=true;
+        super::super::engine::pdf_output(&c,&j).unwrap();
+        let files:Vec<_>=fs::read_dir(&output).unwrap().map(|e|e.unwrap().path()).collect();
+        assert_eq!(files.len(),4);
+        let mut markers=0;
+        for p in files{
+            let d=Document::load(p).unwrap();assert_eq!(d.get_pages().len(),1);
+            markers+=d.extract_text(&[1]).unwrap().matches("(完)").count();
+        }
+        assert_eq!(markers,1);
+    }
+}
