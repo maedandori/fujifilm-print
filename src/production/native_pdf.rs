@@ -204,9 +204,12 @@ impl NativePdf{
         doc.prune_objects();
         // Never overwrite an existing PDF. Cleanup only a partial file we
         // created if serialization failed; engine validates header before print.
-        let mut file=fs::OpenOptions::new().write(true).create_new(true).open(output).map_err(err)?;
-        let result=doc.save_to(&mut file).map_err(err).and_then(|_|file.flush().map_err(err));
-        drop(file);
+        let file=fs::OpenOptions::new().write(true).create_new(true).open(output).map_err(err)?;
+        // lopdf emits many small writes. Flush a bounded buffer before a
+        // successful return; never pass an incomplete output to Sumatra.
+        let mut writer=std::io::BufWriter::with_capacity(64*1024,file);
+        let result=doc.save_to(&mut writer).map_err(err).and_then(|_|writer.flush().map_err(err));
+        drop(writer);
         if result.is_err(){let _=fs::remove_file(output);}
         result
     }

@@ -38,3 +38,14 @@ Status: Draft. Not approved for production use, merge or release.
 - Draft #14 b52e636, HONSYA163 Windows CI 51852564265: 25 Agent + 21 Settings test executions PASS (shared suites repeated), PowerShell A4 numbering and BOM parser PASS, two-EXE ZIP/SHA gate PASS, release skipped. Real installed MS Gothic (msgothic.ttc index 0) generated Japanese PDF with text extracted correctly: 8 ms / 6,284 B (single synthetic trial, no Office/print).
 - Synthetic geometric fixture one-shot 1/10/50 pages: 5/14/52 ms, 2,515/7,022/26,047 B. These are not Excel parity, nor comparative performance. Agent EXE 2,731,520 B (+854,016 versus historical baseline); Settings 2,443,776 B (+900,608).
 - Added isolated repeated benchmark (20 trials per page count with existing embeddable Windows Japanese font), process CPU/working-set high-water/I/O counters. Query runner OS and Excel COM registration read-only. No real PDF, Excel COM comparative test, Office-free Windows or physical printer verified yet.
+
+### Repeated native benchmark (before buffered serialization)
+Windows 11 Pro build 26200, HONSYA163, BC666D6 run 51853192192 PASS; Excel COM registered in both 32/64-bit views, so this is **not** Office-free Windows. 20 trials per size with actual MS Gothic TTC and synthetic blank A4; each trial reads template, map, font anew, validates, writes one PDF. Process-level I/O and working-set high-water, not billed requests or physical disk operations. CPU time granularity about 15.625 ms.
+
+| Pages | Wall p50 / p95 (ms) | CPU p50 (ms) | Output bytes | Process read/write ops per trial |
+|--:|--:|--:|--:|--:|
+| 1 | 16.5955 / 18.342 | 15.625 | 6,832 | 36 / 992 |
+| 10 | 29.036 / 30.312 | 31.250 | 11,231 | 36 / 2,092 |
+| 50 | 82.092 / 87.454 | 78.125 | 30,601 | 36 / 6,972 |
+
+Read bytes per trial 8,993,557 (includes local font), process lifetime peak working set 39,108,608 B. Small writes from PDF serialization motivated a 64 KiB BufWriter; test against same fixture, retain create_new and flush error handling before physical submission. No Office invoked by benchmark; actual Office-free environment and comparison with Excel remain unverified.
