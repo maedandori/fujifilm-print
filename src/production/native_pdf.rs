@@ -363,8 +363,7 @@ mod tests{
     // installs, changes or redistributes a system font, and checks embedding
     // permissions via NativePdf::load_paths before exporting a temporary PDF.
     #[cfg(windows)]
-    #[test] fn native_pdf_with_installed_japanese_font_if_available(){
-        let (dir,pdf,map)=fixture();
+    fn installed_japanese_fixture(pdf:&Path,map:&Path)->Option<(&'static str,u32,NativePdf)>{
         let root=std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(||PathBuf::from(r"C:\Windows")).join("Fonts");
         let mut mapping:serde_json::Value=serde_json::from_slice(&fs::read(&map).unwrap()).unwrap();
         let mut selected=None;
@@ -384,7 +383,12 @@ mod tests{
             }
             if selected.is_some(){break}
         }
-        let Some((name,index,native))=selected else {println!("NATIVE_PDF_WINDOWS_JAPANESE_FONT NOT_MEASURED: no supported embeddable installed font");return};
+        selected
+    }
+    #[cfg(windows)]
+    #[test] fn native_pdf_with_installed_japanese_font_if_available(){
+        let (dir,pdf,map)=fixture();
+        let Some((name,index,native))=installed_japanese_fixture(&pdf,&map) else {println!("NATIVE_PDF_WINDOWS_JAPANESE_FONT NOT_MEASURED: no supported embeddable installed font");return};
         let mut j=Job::parse(include_str!("../../sample-job.json")).unwrap();
         j.cards[0].name="日本語・ひらがな・カタカナ".into();j.cards[0].is_final=true;
         let out=dir.0.join("japanese.pdf");
@@ -396,6 +400,98 @@ mod tests{
         assert!(extracted.contains("日本語"),"{extracted:?}");
         assert!(extracted.contains("(完)"),"{extracted:?}");
         println!("NATIVE_PDF_WINDOWS_JAPANESE_FONT PASS font={name} index={index} ms={} bytes={}",t.elapsed().as_millis(),fs::metadata(&out).unwrap().len());
+    }
+    #[cfg(windows)]
+    #[derive(Clone,Copy,Default)]
+    struct Metrics {cpu_100ns:u64,working_set:usize,peak_working_set:usize,read_ops:u64,write_ops:u64,read_bytes:u64,write_bytes:u64}
+    #[cfg(windows)]
+    fn process_metrics()->Metrics{
+        use std::{ffi::c_void,mem::size_of};
+        #[repr(C)]
+        #[derive(Default)]
+        struct FileTime{low:u32,high:u32}
+        #[repr(C)]
+        #[derive(Default)]
+        struct IoCounters{read_ops:u64,write_ops:u64,other_ops:u64,read_bytes:u64,write_bytes:u64,other_bytes:u64}
+        #[repr(C)]
+        #[derive(Default)]
+        struct MemoryCounters {cb:u32,page_faults:u32,peak_ws:usize,ws:usize,
+            quota_peak_paged_pool:usize,quota_paged_pool:usize,quota_peak_nonpaged_pool:usize,quota_nonpaged_pool:usize,
+            pagefile_usage:usize,peak_pagefile_usage:usize,private_usage:usize}
+        #[link(name="kernel32")]
+        unsafe extern "system"{
+            fn GetCurrentProcess()->*mut c_void;
+            fn GetProcessTimes(h:*mut c_void,creation:*mut FileTime,exit:*mut FileTime,kernel:*mut FileTime,user:*mut FileTime)->i32;
+            fn GetProcessIoCounters(h:*mut c_void,io:*mut IoCounters)->i32;
+        }
+        #[link(name="psapi")]
+        unsafe extern "system"{fn GetProcessMemoryInfo(h:*mut c_void,counters:*mut MemoryCounters,cb:u32)->i32;}
+        let (mut creation,mut exit,mut kernel,mut user)=(FileTime::default(),FileTime::default(),FileTime::default(),FileTime::default());
+        let mut io=IoCounters::default();
+        let mut memory=MemoryCounters{cb:size_of::<MemoryCounters>() as u32,..Default::default()};
+        // SAFETY: current process pseudo-handle, and correctly sized writable C ABI structures.
+        unsafe{
+            let h=GetCurrentProcess();
+            assert_ne!(GetProcessTimes(h,&mut creation,&mut exit,&mut kernel,&mut user),0);
+            assert_ne!(GetProcessIoCounters(h,&mut io),0);
+            assert_ne!(GetProcessMemoryInfo(h,&mut memory,size_of::<MemoryCounters>() as u32),0);
+        }
+        let ticks=|t:FileTime|(u64::from(t.high)<<32)|u64::from(t.low);
+        Metrics{cpu_100ns:ticks(kernel)+ticks(user),working_set:memory.ws,peak_working_set:memory.peak_ws,
+            read_ops:io.read_ops,write_ops:io.write_ops,read_bytes:io.read_bytes,write_bytes:io.write_bytes}
+    }
+    // Run in a separate local test process, no live agent, network, printer or
+    // Office. Captures process-level I/O counters (not physical disk reads)
+    // and working-set high-water mark (not installed Agent idle RAM).
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "isolated synthetic benchmark; CI runs explicitly"]
+    fn native_pdf_benchmark_windows(){
+        let (dir,pdf,map)=fixture();
+        let Some((name,index,native))=installed_japanese_fixture(&pdf,&map) else{
+            println!("NATIVE_PDF_WINDOWS_BENCH NOT_MEASURED: no supported embeddable Japanese font");return
+        };
+        drop(native);
+        let mut j=Job::parse(include_str!("../../sample-job.json")).unwrap();
+        j.cards[0].name="日本語・ひらがな・カタカナ・試験".into();
+        let base_card=j.cards[0].clone();
+        for n_pages in [1,10,50]{
+            j.cards=vec![base_card.clone();n_pages*8];
+            j.cards.last_mut().unwrap().is_final=true;
+            let part=j.part(0,800,0);
+            let numbers=j.label_numbers_for_part(0,800,0);
+            let mut wall=Vec::new();let mut cpu=Vec::new();
+            let mut bytes=0u64;let mut read_ops=0;let mut write_ops=0;let mut read_bytes=0;let mut write_bytes=0;
+            let initial=process_metrics();let mut peak=initial.peak_working_set;
+            for i in 0..20{
+                let output=dir.0.join(format!("bench-{n_pages}-{i}.pdf"));
+                let before=process_metrics();let start=std::time::Instant::now();
+                let native=NativePdf::load_paths(&pdf,&map).unwrap();
+                native.preflight(&j,800).unwrap();
+                native.export(&part,&numbers,&output).unwrap();
+                wall.push(start.elapsed().as_micros() as u64);
+                let after=process_metrics();
+                cpu.push(after.cpu_100ns.saturating_sub(before.cpu_100ns)/10);
+                read_ops+=after.read_ops.saturating_sub(before.read_ops);
+                write_ops+=after.write_ops.saturating_sub(before.write_ops);
+                read_bytes+=after.read_bytes.saturating_sub(before.read_bytes);
+                write_bytes+=after.write_bytes.saturating_sub(before.write_bytes);
+                peak=peak.max(after.peak_working_set);
+                bytes+=fs::metadata(&output).unwrap().len();
+                fs::remove_file(&output).unwrap();
+            }
+            wall.sort_unstable();cpu.sort_unstable();
+            println!("NATIVE_PDF_WINDOWS_BENCH {}",json!({
+                "pages":n_pages,"trials":20,"font":name,"index":index,
+                "wall_ms":{"min":wall[0] as f64/1000.,"p50":(wall[9]+wall[10]) as f64/2000.,"p95":wall[18] as f64/1000.,"max":wall[19] as f64/1000.},
+                "cpu_ms_p50":(cpu[9]+cpu[10]) as f64/2000.,
+                "working_set_before_bytes":initial.working_set,"process_peak_working_set_bytes":peak,
+                "read_ops_mean":read_ops as f64/20.,"write_ops_mean":write_ops as f64/20.,
+                "read_bytes_mean":read_bytes as f64/20.,"write_bytes_mean":write_bytes as f64/20.,
+                "pdf_bytes_mean":bytes as f64/20.,
+                "scope":"Synthetic blank A4, 8/80/400 cards, loads real local font/template/map on every trial; no Office, no printer, no production"
+            }));
+        }
     }
     #[test] fn native_preflight_rejects_unknown_missing_glyph_and_wrong_sha(){
         let (_dir,pdf,map)=fixture();
