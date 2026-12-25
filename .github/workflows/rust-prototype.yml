@@ -44,7 +44,7 @@ jobs:
           rustc --version
           if ($LASTEXITCODE -ne 0) {throw 'rustc failed'}
       - name: Kiểm thử Agent có icon máy in
-        run: cargo test --release --bin print-tray-rust --features agent-icon
+        run: cargo test --release --bin print-tray-rust --features agent-icon -- --show-output
       - name: Test A4 numbering with Windows PowerShell
         shell: powershell
         run: |

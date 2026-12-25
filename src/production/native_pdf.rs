@@ -83,6 +83,9 @@ impl NativePdf{
         }
         let doc=Document::load_mem_with_options(&bytes,LoadOptions{max_decompressed_size:Some(MAX_DECODED),..Default::default()}).map_err(err)?;
         if doc.is_encrypted(){return Err(err("暗号化された原紙は使用できません"))}
+        // lopdf 0.48 returns ObjectId directly; reserve ample ID headroom
+        // before cloning a template for at most 100 pages and two fonts.
+        if doc.max_id>u32::MAX-512{return Err(err("PDFのオブジェクト番号が大きすぎます"))}
         let cat=doc.catalog().map_err(err)?;
         for key in [b"AcroForm".as_slice(),b"OpenAction",b"AA",b"Names"]{
             if cat.has(key){return Err(err("操作・フォーム付き PDF は使用できません。静的原紙を保存してください"))}
@@ -169,8 +172,8 @@ impl NativePdf{
         let mut fonts=Dictionary::new();
         if !chars[0].is_empty(){fonts.set(REGULAR,embed(&mut doc,&self.regular,&chars[0],"FPNativeRegular")?);}
         if !chars[1].is_empty(){fonts.set(BOLD,embed(&mut doc,self.bold.as_ref().ok_or_else(||err("太字フォントがありません"))?,&chars[1],"FPNativeBold")?);}
-        let shared=doc.add_object(dictionary!{"XObject"=>dictionary!{"BG"=>form_id},"Font"=>fonts}).map_err(err)?;
-        let root_pages=doc.new_object_id().map_err(err)?;
+        let shared=doc.add_object(dictionary!{"XObject"=>dictionary!{"BG"=>form_id},"Font"=>fonts});
+        let root_pages=doc.new_object_id();
         let mut kids=Vec::new();
         for page in pages{
             let mut ops=String::from("q /BG Do Q\n");
@@ -192,11 +195,11 @@ impl NativePdf{
             let contents=stream(&mut doc,Dictionary::new(),ops.into_bytes())?;
             let id=doc.add_object(dictionary!{"Type"=>"Page","Parent"=>root_pages,
                 "MediaBox"=>vec![0.into(),0.into(),Object::Real(self.width),Object::Real(self.height)],
-                "Resources"=>shared,"Contents"=>contents}).map_err(err)?;
+                "Resources"=>shared,"Contents"=>contents});
             kids.push(Object::Reference(id));
         }
         doc.objects.insert(root_pages,Object::Dictionary(dictionary!{"Type"=>"Pages","Count"=>kids.len() as i64,"Kids"=>kids}));
-        let catalog=doc.add_object(dictionary!{"Type"=>"Catalog","Pages"=>root_pages}).map_err(err)?;
+        let catalog=doc.add_object(dictionary!{"Type"=>"Catalog","Pages"=>root_pages});
         doc.trailer=dictionary!{"Root"=>catalog};
         doc.prune_objects();
         // Never overwrite an existing PDF. Cleanup only a partial file we
@@ -211,7 +214,7 @@ impl NativePdf{
 fn stream(doc:&mut Document,dict:Dictionary,bytes:Vec<u8>)->Result<ObjectId,String>{
     let mut s=Stream::new(dict,bytes);
     s.compress().map_err(err)?;
-    doc.add_object(s).map_err(err)
+    Ok(doc.add_object(s))
 }
 fn glyph(face:&Face<'_>,c:char)->Result<GlyphId,String>{
     // No replacement glyph: do not generate incorrect production labels.
@@ -267,7 +270,7 @@ fn embed(doc:&mut Document,font:&Font,chars:&BTreeMap<char,u16>,label:&str)->Res
         "ItalicAngle"=>Object::Real(f64::from(face.italic_angle())),
         "Ascent"=>Object::Real(scaled(&face,f64::from(face.ascender()))),"Descent"=>Object::Real(scaled(&face,f64::from(face.descender()))),
         "CapHeight"=>Object::Real(scaled(&face,f64::from(face.capital_height().unwrap_or(face.ascender())))),
-        "StemV"=>80,"FontFile2"=>file}).map_err(err)?;
+        "StemV"=>80,"FontFile2"=>file});
     glyphs.sort_by_key(|x|x.1);
     let mut gidmap=vec![0u8;(glyphs.len()+1)*2];
     let mut widths=Vec::new();
@@ -291,9 +294,9 @@ fn embed(doc:&mut Document,font:&Font,chars:&BTreeMap<char,u16>,label:&str)->Res
     let name=Object::Name(font_name.as_bytes().to_vec());
     let cid_font=doc.add_object(dictionary!{"Type"=>"Font","Subtype"=>"CIDFontType2","BaseFont"=>name.clone(),
         "CIDSystemInfo"=>dictionary!{"Registry"=>Object::string_literal("Adobe"),"Ordering"=>Object::string_literal("Identity"),"Supplement"=>0},
-        "FontDescriptor"=>descriptor,"CIDToGIDMap"=>ids,"DW"=>1000,"W"=>vec![Object::Integer(1),Object::Array(widths)]}).map_err(err)?;
-    doc.add_object(dictionary!{"Type"=>"Font","Subtype"=>"Type0","BaseFont"=>name,"Encoding"=>"Identity-H",
-        "DescendantFonts"=>vec![Object::Reference(cid_font)],"ToUnicode"=>to_unicode}).map_err(err)
+        "FontDescriptor"=>descriptor,"CIDToGIDMap"=>ids,"DW"=>1000,"W"=>vec![Object::Integer(1),Object::Array(widths)]});
+    Ok(doc.add_object(dictionary!{"Type"=>"Font","Subtype"=>"Type0","BaseFont"=>name,"Encoding"=>"Identity-H",
+        "DescendantFonts"=>vec![Object::Reference(cid_font)],"ToUnicode"=>to_unicode}))
 }
 
 #[cfg(test)]
@@ -308,12 +311,12 @@ mod tests{
         fs::create_dir(&dir.0).unwrap();
         let pdf=dir.0.join("blank.pdf");let map=dir.0.join("map.json");
         let mut d=Document::with_version("1.7");
-        let pgs=d.new_object_id().unwrap();
-        let vector=d.add_object(Stream::new(Dictionary::new(),b"0 G 15 15 565 810 re S\n".to_vec())).unwrap();
-        let page=d.add_object(dictionary!{"Type"=>"Page","Parent"=>pgs,"Contents"=>vector}).unwrap();
+        let pgs=d.new_object_id();
+        let vector=d.add_object(Stream::new(Dictionary::new(),b"0 G 15 15 565 810 re S\n".to_vec()));
+        let page=d.add_object(dictionary!{"Type"=>"Page","Parent"=>pgs,"Contents"=>vector});
         d.objects.insert(pgs,Object::Dictionary(dictionary!{"Type"=>"Pages","Kids"=>vec![Object::Reference(page)],"Count"=>1,
             "Resources"=>Dictionary::new(),"MediaBox"=>vec![0.into(),0.into(),595.into(),842.into()]}));
-        let root=d.add_object(dictionary!{"Type"=>"Catalog","Pages"=>pgs}).unwrap();
+        let root=d.add_object(dictionary!{"Type"=>"Catalog","Pages"=>pgs});
         d.trailer.set("Root",root);d.save(&pdf).unwrap();
         fs::write(dir.0.join("fixture.ttf"),include_bytes!("../../tests/fixtures/native-pdf-test.ttf")).unwrap();
         let mut fields=serde_json::Map::new();
@@ -355,6 +358,44 @@ mod tests{
             assert!(native.export(&job.part(0,800,0),&job.label_numbers_for_part(0,800,0),&out).is_err());
             println!("NATIVE_PDF_SYNTHETIC pages={} ms={} bytes={bytes}",count.div_ceil(8),elapsed.as_millis());
         }
+    }
+    // This probes an already-installed Windows font only. It never downloads,
+    // installs, changes or redistributes a system font, and checks embedding
+    // permissions via NativePdf::load_paths before exporting a temporary PDF.
+    #[cfg(windows)]
+    #[test] fn native_pdf_with_installed_japanese_font_if_available(){
+        let (dir,pdf,map)=fixture();
+        let root=std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(||PathBuf::from(r"C:\Windows")).join("Fonts");
+        let mut mapping:serde_json::Value=serde_json::from_slice(&fs::read(&map).unwrap()).unwrap();
+        let mut selected=None;
+        for name in ["msgothic.ttc","meiryo.ttc","YuGothR.ttc","YuGothM.ttc","msmincho.ttc","ipaexg.ttf"]{
+            let path=root.join(name);
+            if !path.is_file(){continue}
+            let data=match read_bounded(&path,MAX_FONT){Ok(v)=>v,Err(_)=>continue};
+            let n=ttf_parser::fonts_in_collection(&data).unwrap_or(1).min(8);
+            for index in 0..n{
+                let face=match Face::parse(&data,index){Ok(v)=>v,Err(_)=>continue};
+                if "日本語・ひらがな・カタカナ部材白完()1234567890".chars().any(|c|face.glyph_index(c).is_none()){continue}
+                mapping["regular"]=json!({"path":path.to_string_lossy(),"index":index});
+                fs::write(&map,serde_json::to_vec(&mapping).unwrap()).unwrap();
+                if let Ok(native)=NativePdf::load_paths(&pdf,&map){
+                    selected=Some((name,index,native));break
+                }
+            }
+            if selected.is_some(){break}
+        }
+        let Some((name,index,native))=selected else {println!("NATIVE_PDF_WINDOWS_JAPANESE_FONT NOT_MEASURED: no supported embeddable installed font");return};
+        let mut j=Job::parse(include_str!("../../sample-job.json")).unwrap();
+        j.cards[0].name="日本語・ひらがな・カタカナ".into();j.cards[0].is_final=true;
+        let out=dir.0.join("japanese.pdf");
+        let t=std::time::Instant::now();
+        native.preflight(&j,8).unwrap();
+        native.export(&j.part(0,8,0),&j.label_numbers_for_part(0,8,0),&out).unwrap();
+        let d=Document::load(&out).unwrap();
+        let extracted=d.extract_text(&[1]).unwrap();
+        assert!(extracted.contains("日本語"),"{extracted:?}");
+        assert!(extracted.contains("(完)"),"{extracted:?}");
+        println!("NATIVE_PDF_WINDOWS_JAPANESE_FONT PASS font={name} index={index} ms={} bytes={}",t.elapsed().as_millis(),fs::metadata(&out).unwrap().len());
     }
     #[test] fn native_preflight_rejects_unknown_missing_glyph_and_wrong_sha(){
         let (_dir,pdf,map)=fixture();
