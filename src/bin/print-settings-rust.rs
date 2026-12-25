@@ -75,7 +75,9 @@ fn pick_file(kind: &str) -> Option<String> {
     let filter=if kind=="xlsx"{
         // Hai chuỗi null liên tiếp theo chuẩn Windows.
         wide("Excel Workbook (*.xlsx)\0*.xlsx\0All Files (*.*)\0*.*\0")
-    }else{wide("Executable (*.exe)\0*.exe\0All Files (*.*)\0*.*\0")};
+    }else if kind=="pdf"{wide("PDF原紙 (*.pdf)\0*.pdf\0")}
+    else if kind=="json"{wide("PDFマッピング (*.json)\0*.json\0")}
+    else{wide("Executable (*.exe)\0*.exe\0All Files (*.*)\0*.*\0")};
     let mut file=vec![0u16;32768];
     let mut info=OpenFileName{size:mem::size_of::<OpenFileName>() as u32,owner:ptr::null_mut(),instance:ptr::null_mut(),
         filter:filter.as_ptr(),custom_filter:ptr::null_mut(),max_custom_filter:0,filter_index:1,
@@ -209,7 +211,7 @@ fn main() {
         ("Số trang tối đa mỗi PDF / 最大ページ数",c.max_pdf_pages.to_string()),
     ];
     let mut labels=Vec::new();let mut inputs=Vec::new();
-    let positions=[12,58,150,196,242,334,380,426];
+    let positions=[12,46,114,148,182,250,284,318];
     for (i,(label,value)) in fields.iter().enumerate(){
         let y=positions[i];
         let mut l=nwg::Label::default();
@@ -219,52 +221,75 @@ fn main() {
         labels.push(l);inputs.push(t);
     }
     let mut p_label=nwg::Label::default();
-    nwg::Label::builder().text("Máy in Windows / Windowsプリンター").parent(&window).position((20,104)).size((320,28)).build(&mut p_label).unwrap();
+    nwg::Label::builder().text("Máy in Windows / Windowsプリンター").parent(&window).position((20,80)).size((320,28)).build(&mut p_label).unwrap();
     let mut printers=vec!["(Máy in mặc định Windows)".to_string()];
     // Chỉ dùng máy in đã lưu để cửa sổ xuất hiện ngay; tải danh sách trên luồng nền.
     if !c.printer_name.is_empty()&&!printers.contains(&c.printer_name){printers.push(c.printer_name.clone());}
     let printer_index=printers.iter().position(|s|s==&c.printer_name).unwrap_or(0);
     let mut printer=nwg::ComboBox::<String>::default();
     nwg::ComboBox::builder().collection(printers).selected_index(Some(printer_index))
-       .parent(&window).position((350,104)).size((380,180)).build(&mut printer).unwrap();
+       .parent(&window).position((350,80)).size((380,180)).build(&mut printer).unwrap();
 
     let mut mode_label=nwg::Label::default();
-    nwg::Label::builder().text("Chế độ in / 印刷方式").parent(&window).position((20,288)).size((320,28)).build(&mut mode_label).unwrap();
+    nwg::Label::builder().text("Chế độ in / 印刷方式").parent(&window).position((20,216)).size((320,28)).build(&mut mode_label).unwrap();
     let mut mode=nwg::ComboBox::<String>::default();
     nwg::ComboBox::builder()
       .collection(vec!["Xuất PDF rồi in / PDFを印刷".to_string(),"Chỉ lưu PDF / PDF保存のみ".to_string()])
       .selected_index(Some(if c.print_mode=="pdf"{1}else{0}))
-      .parent(&window).position((350,288)).size((380,100)).build(&mut mode).unwrap();
+      .parent(&window).position((350,216)).size((380,100)).build(&mut mode).unwrap();
 
     let mut browse_xlsx=nwg::Button::default();let mut browse_folder=nwg::Button::default();let mut browse_exe=nwg::Button::default();
     let mut refresh=nwg::Button::default();let mut test=nwg::Button::default();
-    nwg::Button::builder().text("Test URL + Token").parent(&window).position((741,58)).size((108,28)).build(&mut test).unwrap();
-    nwg::Button::builder().text("Làm mới / 更新").parent(&window).position((741,104)).size((108,28)).build(&mut refresh).unwrap();
-    nwg::Button::builder().text("Chọn file...").parent(&window).position((741,196)).size((108,28)).build(&mut browse_xlsx).unwrap();
-    nwg::Button::builder().text("Chọn thư mục...").parent(&window).position((741,334)).size((108,28)).build(&mut browse_folder).unwrap();
-    nwg::Button::builder().text("Chọn EXE...").parent(&window).position((741,380)).size((108,28)).build(&mut browse_exe).unwrap();
+    nwg::Button::builder().text("Test URL + Token").parent(&window).position((741,46)).size((108,28)).build(&mut test).unwrap();
+    nwg::Button::builder().text("Làm mới / 更新").parent(&window).position((741,80)).size((108,28)).build(&mut refresh).unwrap();
+    nwg::Button::builder().text("Chọn file...").parent(&window).position((741,148)).size((108,28)).build(&mut browse_xlsx).unwrap();
+    nwg::Button::builder().text("Chọn thư mục...").parent(&window).position((741,250)).size((108,28)).build(&mut browse_folder).unwrap();
+    nwg::Button::builder().text("Chọn EXE...").parent(&window).position((741,284)).size((108,28)).build(&mut browse_exe).unwrap();
 
+    let mut engine_label=nwg::Label::default();
+    nwg::Label::builder().text("PDF生成方式").parent(&window).position((20,352)).size((320,28)).build(&mut engine_label).unwrap();
+    let mut engine=nwg::ComboBox::<String>::default();
+    nwg::ComboBox::builder().collection(vec!["Excel COM（従来方式）".into(),"Native PDF（Excel不要）".into()])
+        .selected_index(Some(if c.pdf_engine=="native"{1}else{0}))
+        .parent(&window).position((350,352)).size((380,100)).build(&mut engine).unwrap();
+    let mut pdf_label=nwg::Label::default();let mut mapping_label=nwg::Label::default();
+    nwg::Label::builder().text("PDF原紙").parent(&window).position((20,386)).size((320,28)).build(&mut pdf_label).unwrap();
+    nwg::Label::builder().text("PDFマッピング（JSON）").parent(&window).position((20,420)).size((320,28)).build(&mut mapping_label).unwrap();
+    let mut pdf_input=nwg::TextInput::default();let mut mapping_input=nwg::TextInput::default();
+    nwg::TextInput::builder().text(&c.pdf_template_path).parent(&window).position((350,386)).size((380,28)).build(&mut pdf_input).unwrap();
+    nwg::TextInput::builder().text(&c.pdf_mapping_path).parent(&window).position((350,420)).size((380,28)).build(&mut mapping_input).unwrap();
+    let mut browse_pdf=nwg::Button::default();let mut browse_mapping=nwg::Button::default();
+    nwg::Button::builder().text("選択...").parent(&window).position((741,386)).size((108,28)).build(&mut browse_pdf).unwrap();
+    nwg::Button::builder().text("選択...").parent(&window).position((741,420)).size((108,28)).build(&mut browse_mapping).unwrap();
+    let mut pdf_check=nwg::Button::default();let mut pdf_test=nwg::Button::default();let mut pdf_status=nwg::Label::default();
+    nwg::Button::builder().text("原紙・フォント確認").parent(&window).position((350,454)).size((185,28)).build(&mut pdf_check).unwrap();
+    nwg::Button::builder().text("テストPDF作成（印刷なし）").parent(&window).position((545,454)).size((304,28)).build(&mut pdf_test).unwrap();
+    nwg::Label::builder().text("日本語フォント・マッピング: 未確認").parent(&window).position((20,488)).size((820,28)).build(&mut pdf_status).unwrap();
+    let native_selected=c.pdf_engine=="native";
+    pdf_input.set_enabled(native_selected);mapping_input.set_enabled(native_selected);
+    browse_pdf.set_enabled(native_selected);browse_mapping.set_enabled(native_selected);
+    pdf_check.set_enabled(native_selected);pdf_test.set_enabled(native_selected);
     let mut auto=nwg::CheckBox::default(); let mut boot=nwg::CheckBox::default();
     nwg::CheckBox::builder().text("Tự động kiểm tra cập nhật khi rảnh / 待機中に自動更新").parent(&window)
-        .position((20,486)).size((550,32))
+        .position((20,522)).size((550,32))
         .check_state(if c.auto_update_enabled{nwg::CheckBoxState::Checked}else{nwg::CheckBoxState::Unchecked})
         .build(&mut auto).unwrap();
     nwg::CheckBox::builder().text("Khởi động cùng Windows khi đăng nhập / Windows起動").parent(&window)
-        .position((20,527)).size((550,32))
+        .position((20,556)).size((550,32))
         .check_state(if startup_checked(){nwg::CheckBoxState::Checked}else{nwg::CheckBoxState::Unchecked})
         .build(&mut boot).unwrap();
 
     let mut note=nwg::Label::default();
-    nwg::Label::builder().text(&format!("Phiên bản Settings: fp{app_version} | Lưu config.ini | Excel 2013 cần thiết để xuất PDF."))
-        .parent(&window).position((20,563)).size((820,28)).build(&mut note).unwrap();
+    nwg::Label::builder().text(&format!("Phiên bản Settings: fp{app_version} | Lưu config.ini | Excel COM hoặc Native PDF."))
+        .parent(&window).position((20,590)).size((820,28)).build(&mut note).unwrap();
 
     // Settings hiển thị thông tin updater thực tế, không mô phỏng phần trăm chạy.
     let mut update_label=nwg::Label::default();
     nwg::Label::builder().text("Cập nhật Rust / 更新状況: Chưa có hoạt động cập nhật")
-        .parent(&window).position((20,598)).size((820,26)).build(&mut update_label).unwrap();
+        .parent(&window).position((20,624)).size((820,26)).build(&mut update_label).unwrap();
     let mut update_bar=nwg::ProgressBar::default();
     nwg::ProgressBar::builder().range(0..100).pos(0)
-        .parent(&window).position((20,630)).size((820,22)).build(&mut update_bar).unwrap();
+        .parent(&window).position((20,650)).size((820,22)).build(&mut update_bar).unwrap();
     if let Some((percent,status))=read_update_progress(){
         update_bar.set_pos(percent);
         update_label.set_text(&format!("Cập nhật Rust / 更新状況: {status}"));
@@ -273,8 +298,8 @@ fn main() {
     nwg::Timer::builder().parent(&window).interval(750).stopped(false).build(&mut update_timer).unwrap();
     let update_timer_handle=update_timer.handle;
     let mut save=nwg::Button::default();let mut close=nwg::Button::default();
-    nwg::Button::builder().text("Lưu cấu hình / 設定を保存").parent(&window).position((465,690)).size((205,42)).build(&mut save).unwrap();
-    nwg::Button::builder().text("Đóng / 閉じる").parent(&window).position((692,690)).size((150,42)).build(&mut close).unwrap();
+    nwg::Button::builder().text("Lưu cấu hình / 設定を保存").parent(&window).position((465,688)).size((205,42)).build(&mut save).unwrap();
+    nwg::Button::builder().text("Đóng / 閉じる").parent(&window).position((692,688)).size((150,42)).build(&mut close).unwrap();
 
     // Spooler có thể chặn rất lâu nếu có máy in mạng offline.
     // Tuyệt đối không gọi EnumPrintersW trên luồng giao diện.
@@ -294,6 +319,7 @@ fn main() {
     let update_label=Rc::new(update_label);
     let update_bar=Rc::new(update_bar);
     let handles=(save.handle,close.handle,refresh.handle,browse_xlsx.handle,browse_folder.handle,browse_exe.handle,test.handle);
+    let native_handles=[browse_pdf.handle,browse_mapping.handle,pdf_check.handle,pdf_test.handle];
     let win=window.handle;
     let callback=nwg::full_bind_event_handler(&win,move|ev,_data,h|{
         if ev==nwg::Event::OnTimerTick && h==update_timer_handle {
@@ -316,6 +342,17 @@ fn main() {
             return;
         }
         if ev==nwg::Event::OnWindowClose&&h==win {nwg::stop_thread_dispatch();return}
+        if ev==nwg::Event::OnComboxBoxSelection&&h==engine.handle{
+            let on=engine.selection_string().as_deref()==Some("Native PDF（Excel不要）");
+            pdf_input.set_enabled(on);mapping_input.set_enabled(on);
+            browse_pdf.set_enabled(on);browse_mapping.set_enabled(on);
+            pdf_check.set_enabled(on);pdf_test.set_enabled(on);
+            pdf_status.set_text(if on{"日本語フォント・マッピング: 未確認"}else{"Excel COM（従来方式）"});
+            return;
+        }
+        if ev==nwg::Event::OnTextInput&&(h==pdf_input.handle||h==mapping_input.handle){
+            pdf_status.set_text("日本語フォント・マッピング: 未確認");return;
+        }
         if ev!=nwg::Event::OnButtonClick {return}
         if h==handles.1 {nwg::stop_thread_dispatch();return}
         if h==handles.6 {
@@ -335,6 +372,27 @@ fn main() {
         } else if h==handles.3 {if let Some(s)=pick_file("xlsx"){inputs[3].set_text(&s);}}
         else if h==handles.4 {if let Some(s)=pick_file("folder"){inputs[5].set_text(&s);}}
         else if h==handles.5 {if let Some(s)=pick_file("exe"){inputs[6].set_text(&s);}}
+        else if h==native_handles[0] {if let Some(s)=pick_file("pdf"){pdf_input.set_text(&s);pdf_status.set_text("日本語フォント・マッピング: 未確認");}}
+        else if h==native_handles[1] {if let Some(s)=pick_file("json"){mapping_input.set_text(&s);pdf_status.set_text("日本語フォント・マッピング: 未確認");}}
+        else if h==native_handles[2]||h==native_handles[3] {
+            let result=(||->Result<String,String>{
+                let path=|s:String|Config::default().path(s.trim());
+                let native=production::native_pdf::NativePdf::load_paths(&path(pdf_input.text()),&path(mapping_input.text()))?;
+                let mut job=production::Job::parse(include_str!("../../sample-job.json"))?;
+                job.cards[0].name="日本語・ひらがな・カタカナ".into();
+                job.cards[1].is_final=true;
+                native.preflight(&job,8)?;
+                if h==native_handles[2]{return Ok("PDF原紙・マッピング・日本語サンプル: OK".into())}
+                // Test output is local and never invokes the live engine or Sumatra.
+                let output=std::env::temp_dir().join(format!("fujifilm-native-test-{}.pdf",uuid::Uuid::new_v4()));
+                native.export(&job.part(0,8,0),&job.label_numbers_for_part(0,8,0),&output)?;
+                Ok(format!("テストPDF: {}（印刷なし）",output.display()))
+            })();
+            match result{
+                Ok(msg)=>{pdf_status.set_text("日本語フォント・マッピング: 確認 OK");nwg::simple_message("Native PDF",&msg);}
+                Err(e)=>{pdf_status.set_text("日本語フォント・マッピング: エラー");nwg::error_message("Native PDF",&e);}
+            }
+        }
         else if h==handles.0 {
             let parse=||->Result<Config,String>{
                 let poll_seconds=inputs[4].text().parse::<u64>().map_err(|_|"Chu kỳ phải là số")?;
@@ -347,9 +405,12 @@ fn main() {
                     pdf_output_path:inputs[5].text().trim().into(),pdf_printer_exe:inputs[6].text().trim().into(),
                     print_mode:if m.selection_string().as_deref()==Some("Chỉ lưu PDF / PDF保存のみ"){"pdf".into()}else{"pdfprint".into()},
                     auto_update_enabled:a.check_state()==nwg::CheckBoxState::Checked,
+                    pdf_engine:if engine.selection_string().as_deref()==Some("Native PDF（Excel不要）"){"native".into()}else{"excel".into()},
+                    pdf_template_path:pdf_input.text().trim().into(),pdf_mapping_path:mapping_input.text().trim().into(),
                 };
                 c.check()?;
-                if !c.template_path.to_ascii_lowercase().ends_with(".xlsx"){return Err("Mẫu phải là file .xlsx".into())}
+                if c.pdf_engine=="excel" && !c.template_path.to_ascii_lowercase().ends_with(".xlsx"){return Err("Mẫu phải là file .xlsx".into())}
+                if c.pdf_engine=="native"{production::native_pdf::NativePdf::load(&c)?;}
                 if !c.pdf_output_path.is_empty()&&!std::path::Path::new(&c.pdf_output_path).is_absolute(){return Err("Thư mục PDF phải là đường dẫn tuyệt đối".into())}
                 if c.print_mode=="pdfprint"&&!c.pdf_printer_exe.to_ascii_lowercase().ends_with(".exe"){return Err("Bộ in PDF cần file .exe".into())}
                 Ok(c)

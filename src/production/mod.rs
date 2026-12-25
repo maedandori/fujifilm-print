@@ -2,6 +2,8 @@ pub mod status;
 pub mod socket;
 pub mod engine;
 pub mod housekeeping;
+pub mod native_pdf_layout;
+pub mod native_pdf;
 use serde::{Deserialize,Serialize};
 use std::{collections::BTreeMap,fs,path::{Path,PathBuf}};
 
@@ -9,11 +11,13 @@ use std::{collections::BTreeMap,fs,path::{Path,PathBuf}};
 pub struct Config {
  pub api_base_url:String,pub agent_token:String,pub printer_name:String,pub printer_display_name:String,
  pub template_path:String,pub pdf_output_path:String,pub pdf_printer_exe:String,pub print_mode:String,
- pub poll_seconds:u64,pub max_pdf_pages:usize,pub auto_update_enabled:bool
+ pub poll_seconds:u64,pub max_pdf_pages:usize,pub auto_update_enabled:bool,
+ pub pdf_engine:String,pub pdf_template_path:String,pub pdf_mapping_path:String
 }
 impl Default for Config {fn default()->Self {Self{api_base_url:String::new(),agent_token:String::new(),printer_name:String::new(),printer_display_name:String::new(),
  template_path:"template.xlsx".into(),pdf_output_path:String::new(),pdf_printer_exe:"SumatraPDF.exe".into(),print_mode:"pdfprint".into(),
- poll_seconds:3,max_pdf_pages:96,auto_update_enabled:true}}}
+ poll_seconds:3,max_pdf_pages:96,auto_update_enabled:true,
+ pdf_engine:"excel".into(),pdf_template_path:String::new(),pdf_mapping_path:String::new()}}}
 impl Config {
  pub fn load(path:&Path)->Result<Self,String> {
   let s=fs::read_to_string(path).map_err(|e|format!("Không đọc được config.ini: {e}"))?;
@@ -29,18 +33,23 @@ impl Config {
   c.poll_seconds=get("PollSeconds").unwrap_or("3".into()).parse().map_err(|_|"PollSeconds không hợp lệ")?;
   c.max_pdf_pages=get("MaxPdfPages").unwrap_or("96".into()).parse().map_err(|_|"MaxPdfPages không hợp lệ")?;
   c.auto_update_enabled=get("AutoUpdateEnabled").as_deref()!=Some("0");
+  c.pdf_engine=get("PdfEngine").unwrap_or(c.pdf_engine);
+  c.pdf_template_path=get("PdfTemplatePath").unwrap_or_default();c.pdf_mapping_path=get("PdfMappingPath").unwrap_or_default();
   c.check()?;Ok(c)
  }
  pub fn check(&self)->Result<(),String>{
   if !(2..=300).contains(&self.poll_seconds){return Err("PollSeconds phải trong 2..300".into())}
   if !(1..=100).contains(&self.max_pdf_pages){return Err("MaxPdfPages phải trong 1..100".into())}
   if !matches!(self.print_mode.as_str(),"pdf"|"pdfprint"|"printer"){return Err("PrintMode không hợp lệ".into())}
-  if self.template_path.is_empty(){return Err("TemplatePath trống".into())}
+  if !matches!(self.pdf_engine.as_str(),"excel"|"native"){return Err("PDF生成方式が無効です (excel/native)".into())}
+  if self.pdf_engine=="excel"&&self.template_path.is_empty(){return Err("TemplatePath trống".into())}
+  if self.pdf_engine=="native"&&(self.pdf_template_path.is_empty()||self.pdf_mapping_path.is_empty()){return Err("PDF原紙とマッピングが必要です".into())}
+  if self.pdf_template_path.contains(['\r','\n'])||self.pdf_mapping_path.contains(['\r','\n']){return Err("PDF設定に改行は使用できません".into())}
   Ok(())
  }
  pub fn save(&self,path:&Path)->Result<(),String>{
   self.check()?;
-  let content=format!("[PrintAgent]\nApiBaseUrl={}\nAgentToken={}\nPrinterName={}\nPrinterDisplayName={}\nTemplatePath={}\nPollSeconds={}\nMaxPdfPages={}\nPrintMode={}\nPdfOutputPath={}\nPdfPrinterExe={}\nAutoUpdateEnabled={}\n",self.api_base_url,self.agent_token,self.printer_name,self.printer_display_name,self.template_path,self.poll_seconds,self.max_pdf_pages,self.print_mode,self.pdf_output_path,self.pdf_printer_exe,if self.auto_update_enabled{"1"}else{"0"});
+  let content=format!("[PrintAgent]\nApiBaseUrl={}\nAgentToken={}\nPrinterName={}\nPrinterDisplayName={}\nTemplatePath={}\nPollSeconds={}\nMaxPdfPages={}\nPrintMode={}\nPdfOutputPath={}\nPdfPrinterExe={}\nAutoUpdateEnabled={}\nPdfEngine={}\nPdfTemplatePath={}\nPdfMappingPath={}\n",self.api_base_url,self.agent_token,self.printer_name,self.printer_display_name,self.template_path,self.poll_seconds,self.max_pdf_pages,self.print_mode,self.pdf_output_path,self.pdf_printer_exe,if self.auto_update_enabled{"1"}else{"0"},self.pdf_engine,self.pdf_template_path,self.pdf_mapping_path);
   if content.contains('\r'){return Err("Dữ liệu có ký tự xuống dòng không hợp lệ".into())}
   let tmp=path.with_extension("ini.tmp");fs::write(&tmp,content).map_err(|e|e.to_string())?;
   if path.exists(){let bak=path.with_extension("ini.bak");fs::copy(path,bak).map_err(|e|e.to_string())?;}
@@ -299,3 +308,20 @@ use super::*;
 }
 }
 
+
+#[cfg(test)]
+#[test]
+fn native_config_backward_compatible_and_local_only(){
+ let d=std::env::temp_dir().join(format!("fp-native-config-{}",uuid::Uuid::new_v4()));fs::create_dir(&d).unwrap();
+ let p=d.join("config.ini");
+ fs::write(&p,"[PrintAgent]\nAgentToken=test-only\nTemplatePath=existing.xlsx\n").unwrap();
+ let mut c=Config::load(&p).unwrap();
+ assert_eq!(c.pdf_engine,"excel");assert_eq!(c.agent_token,"test-only");
+ let old_snapshot=c.snapshot();
+ c.pdf_engine="native".into();c.pdf_template_path="原紙.pdf".into();c.pdf_mapping_path="原紙.json".into();
+ c.save(&p).unwrap();let new=Config::load(&p).unwrap();
+ assert_eq!(new.pdf_engine,"native");assert_eq!(new.pdf_template_path,"原紙.pdf");assert_eq!(new.pdf_mapping_path,"原紙.json");
+ assert_eq!(new.agent_token,"test-only");assert_eq!(new.template_path,"existing.xlsx");
+ assert_eq!(new.snapshot(),old_snapshot); // Existing Worker contract unchanged.
+ fs::remove_dir_all(d).unwrap();
+}

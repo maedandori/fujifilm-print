@@ -21,6 +21,9 @@ sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 tungstenite = { version = "0.24", features = ["native-tls"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+lopdf = { version = "=0.48.0", default-features = false }
+ttf-parser = "=0.25.1"
+subsetter = { version = "=0.2.6", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 native-windows-gui = { version = "1.0", features = ["tray-notification", "message-window", "menu", "cursor", "embed-resource", "progress-bar", "timer"] }

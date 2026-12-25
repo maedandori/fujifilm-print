@@ -44,7 +44,24 @@ jobs:
           rustc --version
           if ($LASTEXITCODE -ne 0) {throw 'rustc failed'}
       - name: Kiểm thử Agent có icon máy in
-        run: cargo test --release --bin print-tray-rust --features agent-icon
+        run: cargo test --release --bin print-tray-rust --features agent-icon -- --show-output
+      - name: Benchmark Native PDF (synthetic local, no print)
+        if: github.event_name == 'pull_request'
+        shell: powershell
+        run: |
+          # Read only: registry evidence of Excel COM, not a guarantee Office is absent.
+          $os=Get-CimInstance Win32_OperatingSystem
+          $registered=@()
+          foreach($view in @('Registry32','Registry64')) {
+            $root=[Microsoft.Win32.RegistryKey]::OpenBaseKey('ClassesRoot', $view)
+            try {
+              $key=$root.OpenSubKey('Excel.Application\CLSID')
+              if($null -ne $key){$registered+=$view;$key.Dispose()}
+            } finally {$root.Dispose()}
+          }
+          Write-Host ("NATIVE_PDF_RUNNER_OS "+$os.Caption+" build "+$os.BuildNumber+"; Excel COM registered views: "+($registered -join ','))
+          cargo test --release --bin print-tray-rust --features agent-icon production::native_pdf::tests::native_pdf_benchmark_windows -- --ignored --exact --nocapture
+          if ($LASTEXITCODE -ne 0) {throw 'Native synthetic benchmark failed'}
       - name: Test A4 numbering with Windows PowerShell
         shell: powershell
         run: |
